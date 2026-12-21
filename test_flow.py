@@ -1,0 +1,445 @@
+"""Parsery kroków zakupu na zanonimizowanych fragmentach prawdziwych stron KOLEO. Bez przeglądarki."""
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import flow
+
+SUMMARY_TEXT = """120,00 zł
+Opcje podróży
+Poznań Główny - Wrocław Główny
+Odjazd:
+piątek, 14 maja 2027, 12:10
+ZASTOSOWANA OFERTA
+Poznań Główny - Wrocław Główny (170 km)
+48,50 zł
+J-Promo III: 1 × Student 51%
+PLAN PODRÓŻY
+IC
+12345 PRZYKŁAD (P1)
+Klasa
+7 (Wagon bezprzedziałowy)
+52 (Okno)
+PASAŻER
+Wybierz metodę płatności
+Konto KOLEO
+Dostępne: 120,00 zł
+BLIK
+Do zapłaty
+48,50 zł
+Zapłać za bilet
+"""
+OPTIONS_TEXT = """120,00 zł
+Wybierz klasę
+Klasa 1
++ 30,00 zł
+Klasa 2
+Preferencje usytuowania
+Wybrano 1 z 1
+Dowolne
+−
+＋
+Okno
+1
+−
+＋
+Środek
+−
+＋
+Korytarz
+−
+＋
+Bambetle lub zwierzaki
+Brak rowerów
+Razem
+48,50 zł
+Dalej
+"""
+OPTIONS_RAW = {"place_type": [
+    {"value": "4", "checked": False, "label": "Klasa 1 + 30,00 zł", "selected": False},
+    {"value": "5", "checked": False, "label": "Klasa 2", "selected": True},
+    {"value": "1", "checked": True, "label": "Obojętne", "selected": True},
+    {"value": "2", "checked": False, "label": "Wagon przedziałowy", "selected": False},
+    {"value": "3", "checked": False, "label": "Wagon bezprzedziałowy", "selected": False}],
+    "mode": [{"value": "preferences", "checked": True, "label": "Preferencja miejsca", "selected": True},
+             {"value": "seat_map", "checked": False, "label": "Graficzny wybór miejsca", "selected": False}],
+    "offers": [{"value": "x", "checked": True, "label": "J-Promo III 48,50 zł", "selected": True}],
+    "wagons": [], "seats": []}
+
+
+class Page:
+    def __init__(self, url, text, evaluated=None):
+        self.url, self._text, self._eval = url, text, evaluated
+        self.wait_for_selector = AsyncMock()
+
+    async def inner_text(self, _):
+        return self._text
+
+    async def evaluate(self, *_):
+        return self._eval
+
+
+class Parsers(unittest.IsolatedAsyncioTestCase):
+    def test_balance_is_first_amount_in_header(self):
+        self.assertEqual(flow.parse_balance("120,00 zł\nPanel użytkownika\n48,50 zł"), "120.00")
+        self.assertIsNone(flow.parse_balance("Zaloguj się\nPKP"))
+
+    def test_tickets(self):
+        t = flow.parse_tickets("Moje bilety\nBilet nieopłacony\nDokonaj płatności")
+        self.assertEqual((t["unpaid_entries"], t["visible_actions"], t["no_tickets"]), (1, ["Dokonaj płatności"], False))
+        self.assertTrue(flow.parse_tickets("Moje bilety\nNie masz żadnych aktywnych biletów")["no_tickets"])
+
+    def test_departure_and_fare(self):
+        self.assertEqual(flow.parse_departure("piątek, 14 maja 2027, 12:10"), ("2027-05-14", "12:10"))
+        self.assertEqual(flow.parse_departure("brak"), (None, None))
+        self.assertEqual((flow.fare_of("Student (do 26 lat)"), flow.fare_of("Bilet normalny"), flow.fare_of("Senior")),
+                         ("student", "normal", None))
+
+    async def test_read_summary(self):
+        page = Page("https://koleo.pl/summary/123", SUMMARY_TEXT)
+        s = await flow.read_summary(page)
+        self.assertEqual((s["total_pln"], s["origin"], s["destination"], s["date_iso"], s["time_local"]),
+                         ("48.50", "Poznań Główny", "Wrocław Główny", "2027-05-14", "12:10"))
+        self.assertEqual((s["passengers"], s["fare"]), (1, "student"))
+        self.assertEqual(s["seats"], [{"coach": "7", "seat": "52", "coach_layout": "open_plan", "seat_side": "window"}])
+        self.assertIsNone(s["class_number"])  # klasa jest w Podsumowaniu tylko ikoną
+        flow._CLASS_BY_SUMMARY["https://koleo.pl/summary/123"] = 2
+        self.assertEqual((await flow.read_summary(page))["class_number"], 2)
+        self.assertEqual((await flow.read_summary(Page("https://koleo.pl/my", "")))["status"], "not_summary_page")
+
+    async def test_read_options(self):
+        page = Page("https://koleo.pl/traveloptions/55", OPTIONS_TEXT, OPTIONS_RAW)
+        o = await flow.read_options(page)
+        self.assertEqual((o["class"], o["mode"], o["layout"], o["picked"], o["needed"], o["total_pln"]),
+                         (2, "preference", "any", 1, 1, "48.50"))
+        self.assertEqual(o["preferences"], {"any": 0, "window": 1, "middle": 0, "aisle": 0})
+        self.assertEqual((await flow.read_options(Page("https://koleo.pl/my", "")))["status"], "not_options_page")
+
+    async def test_payment_state(self):
+        rows = [{"value": "koleowallet", "disabled": False, "checked": False, "label": "Konto KOLEO Dostępne: 120,00 zł"},
+                {"value": "blik", "disabled": False, "checked": False, "label": "BLIK"}]
+        st = await flow.payment_state(Page("https://koleo.pl/summary/9", "", rows))
+        self.assertEqual((st["balance_available"], st["wallet_available_pln"], st["selected"]), (True, "120.00", None))
+        rows[0]["disabled"] = True
+        self.assertFalse((await flow.payment_state(Page("https://koleo.pl/summary/9", "", rows)))["balance_available"])
+
+    async def test_pay_refuses_outside_summary(self):
+        out = await flow.pay_from_balance(Page("https://koleo.pl/traveloptions/5", ""))
+        self.assertEqual((out["status"], out["paid"]), ("not_summary_page", False))
+
+    async def test_open_summary_requires_options_page_and_seat(self):
+        self.assertEqual((await flow.open_summary(Page("https://koleo.pl/my", ""), {}))["status"], "not_options_page")
+        raw = {**OPTIONS_RAW, "mode": [{"value": "seat_map", "checked": True, "label": "", "selected": True}]}
+        page = Page("https://koleo.pl/traveloptions/55", OPTIONS_TEXT.replace("Okno\n1", "Okno"), raw)
+        self.assertEqual((await flow.open_summary(page, {}))["status"], "seat_missing")
+
+    async def test_open_summary_specific_mode_counts_pairs_without_counter(self):
+        raw = {**OPTIONS_RAW, "mode": [{"value": "place_indication", "checked": True, "label": "", "selected": True}],
+               "wagons": ["17"], "seats": ["17"]}
+        page = Page("https://koleo.pl/traveloptions/55", OPTIONS_TEXT.replace("Wybrano 1 z 1\n", ""), raw)
+        self.assertEqual((await flow.open_summary(page, {"passengers": 2}))["status"], "seat_missing")  # tylko 1 z 2 miejsc
+
+
+class Counters(Page):
+    """Atrapa Opcji podróży z licznikami dodatków: klik zmienia stan jak na stronie KOLEO."""
+
+    def __init__(self, counts=None, max_count=2, present=("Rower", "Pies", "Bagaż"), frozen=()):
+        super().__init__("https://koleo.pl/traveloptions/55", OPTIONS_TEXT)
+        self.counts = {n: 0 for n in present}
+        self.counts.update(counts or {})
+        self.max, self.frozen, self.clicks = max_count, frozen, []
+
+    async def evaluate(self, *_):
+        extras = [{"name": n, "count": c, "max": self.max, "text": f"{c} + {c * 11.9:.2f} zł".replace(".", ",")}
+                  for n, c in self.counts.items()]
+        return {**OPTIONS_RAW, "extras": extras}
+
+    async def step(self, _page, label, kind):
+        self.clicks.append((label, kind))
+        if label not in self.frozen:
+            self.counts[label] += 1 if kind == "increase" else -1
+
+
+def clickable(page):
+    """Dodaj przycisk „Dalej”, który przenosi atrapę do Podsumowania."""
+    async def to_summary(*_a, **_k):
+        page.url = "https://koleo.pl/summary/77"
+    page.button = MagicMock()
+    page.button.first.click = AsyncMock()
+    page.get_by_role = MagicMock(return_value=page.button)
+    page.wait_for_url = AsyncMock(side_effect=to_summary)
+    page.wait_for_selector = AsyncMock()
+    return page
+
+
+class Extras(unittest.IsolatedAsyncioTestCase):
+    """Rower, pies i bagaż ponadwymiarowy w Opcjach podróży."""
+
+    async def set(self, page, **want):
+        with patch.object(flow, "_step_extra", page.step, create=True):
+            return await flow.set_extras(page, want)
+
+    async def options_step(self, page, **r):
+        with patch.object(flow, "_step_extra", page.step, create=True), \
+                patch.object(flow, "apply_controls", AsyncMock(return_value={"seat_selection": True})):
+            return await flow.options_step(page, {"passengers": 2, "max_total_pln": "100", **r}, {})
+
+    async def test_read_options_reports_counters_without_side_preferences(self):
+        raw = {**OPTIONS_RAW, "extras": [{"name": "Dowolne", "count": 1, "max": 1, "text": "Dowolne 1 pasażer"},
+                                         {"name": "Rower", "count": 1, "max": 2, "text": "1 rower + 11,90 zł"},
+                                         {"name": "Pies", "count": 0, "max": 2, "text": "Brak psów + 0,00 zł"}]}
+        out = await flow.read_options(Page("https://koleo.pl/traveloptions/55", OPTIONS_TEXT, raw))
+        self.assertEqual(out["extras"], {"bikes": {"count": 1, "max": 2, "price_pln": "11.90"},
+                                         "dogs": {"count": 0, "max": 2, "price_pln": "0.00"}})
+
+    async def test_sets_exact_counts_and_clears_leftovers(self):
+        page = Counters({"Rower": 1})
+        out = await self.set(page, dogs=2)
+        self.assertEqual((out["ok"], page.counts), (True, {"Rower": 0, "Pies": 2, "Bagaż": 0}))
+
+    async def test_over_limit_is_reported_without_clicking(self):
+        page = Counters(max_count=1)
+        out = await self.set(page, bikes=2)
+        self.assertEqual((out, page.clicks), ({"ok": False, "problems": {"bikes": "limit"}}, []))
+
+    async def test_missing_counter_matters_only_when_requested(self):
+        self.assertTrue((await self.set(Counters(present=("Rower",))))["ok"])
+        out = await self.set(Counters(present=("Rower",)), dogs=1)
+        self.assertEqual(out, {"ok": False, "problems": {"dogs": "unavailable"}})
+
+    async def test_click_without_effect_is_not_reported_as_success(self):
+        out = await self.set(Counters(frozen=("Rower",)), bikes=1)
+        self.assertEqual(out, {"ok": False, "problems": {"bikes": "not_applied"}})
+
+    async def test_options_step_adds_requested_extras(self):
+        out = await self.options_step(Counters(), bikes=1)
+        self.assertEqual((out["status"], out["applied"]["extras"], out["options"]["extras"]["bikes"]["count"]),
+                         ("options", True, 1))
+
+    async def test_options_step_stops_when_extra_cannot_be_set(self):
+        out = await self.options_step(Counters(present=()), bikes=1)
+        self.assertEqual((out["status"], out["extras_problems"]), ("extras_unavailable", {"bikes": "unavailable"}))
+        self.assertNotIn("next_step", out)
+
+    async def test_options_step_checks_limit_again_after_extras(self):
+        out = await self.options_step(Counters(), bikes=1, max_total_pln="20.00")
+        self.assertEqual(out["status"], "over_limit")
+
+    async def test_open_summary_refuses_when_page_extras_differ(self):
+        page = clickable(Counters())
+        out = await flow.open_summary(page, {"bikes": 1, "max_total_pln": "100"})
+        self.assertEqual(out["status"], "extras_mismatch")
+        page.button.first.click.assert_not_awaited()
+
+    async def test_open_summary_refuses_over_limit(self):
+        page = clickable(Counters({"Rower": 1}))
+        out = await flow.open_summary(page, {"bikes": 1, "max_total_pln": "20"})
+        self.assertEqual(out["status"], "over_limit")
+        page.button.first.click.assert_not_awaited()
+
+    async def test_summary_confirms_extras_only_with_the_same_total(self):
+        page = clickable(Counters({"Rower": 1}))
+        with patch.object(flow, "read_summary", AsyncMock(return_value={"status": "read"})):
+            out = await flow.open_summary(page, {"bikes": 1, "max_total_pln": "100"})
+        self.assertEqual(out["status"], "summary")
+        same = await flow.read_summary(Page(page.url, SUMMARY_TEXT))
+        self.assertEqual((same.get("extras"), same.get("extras_source")),
+                         ({"bikes": 1, "dogs": 0, "luggage": 0}, "options_step"))
+        other = await flow.read_summary(Page(page.url, SUMMARY_TEXT.replace("Do zapłaty\n48,50 zł", "Do zapłaty\n14,04 zł")))
+        self.assertTrue(other.get("extras_conflict"))
+        self.assertNotIn("extras", other)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class Groups(unittest.TestCase):
+    PEOPLE = [{"idx": 0, "name": "Anna Kowalska", "fare": "Student (do 26 lat)", "selected": True},
+              {"idx": 1, "name": "Jan Nowak", "fare": "Bilet normalny", "selected": False},
+              {"idx": 2, "name": "Jan Wiśniewski", "fare": "Student (do 26 lat)", "selected": False}]
+
+    def test_passenger_matching(self):
+        self.assertEqual(flow.match_passengers(self.PEOPLE, ["anna", "Jan Nowak"]), ([0, 1], None))
+        self.assertEqual(flow.match_passengers(self.PEOPLE, ["Jan Wi"])[0], [2])
+        ids, problem = flow.match_passengers(self.PEOPLE, ["Jan"])
+        self.assertEqual((ids, problem["status"], problem["candidates"]), ([], "passenger_ambiguous", ["Jan N.", "Jan W."]))
+        self.assertEqual(flow.match_passengers(self.PEOPLE, ["Ewa"])[1]["status"], "passenger_unknown")
+        self.assertEqual(flow.match_passengers(self.PEOPLE, ["Anna", "anna kowalska"])[1]["status"], "passenger_duplicate")
+        self.assertNotIn("Kowalska", str(flow.match_passengers(self.PEOPLE, ["Ewa"])[1]))  # bez pełnych nazwisk
+
+    def test_short_name(self):
+        self.assertEqual((flow.short_name("Anna Kowalska"), flow.short_name("Jan")), ("Anna K.", "Jan"))
+
+    def test_parse_passengers(self):
+        text = "120,00 zł\nPasażerowie\nCeny pokazywane są dla 1 pasażera\nAnna Kowalska\nStudent (do 26 lat)\nEDYTUJ\nJan Nowak\nBilet normalny\nEDYTUJ\nKOLEO"
+        self.assertEqual(flow.parse_passengers(text), [{"name": "Anna K.", "fare": "Student (do 26 lat)"},
+                                                       {"name": "Jan N.", "fare": "Bilet normalny"}])
+
+    def test_discounts_and_option_picking(self):
+        raw = ["Nie ustawiono", "0% Bilet normalny", "0%Bilet normalny", "37%Uczeń (do 24 lat)", "51%Student (do 26 lat)",
+               "51%Doktorant (do 35 lat)", "100%Dziecko do lat 4"]
+        d = flow.parse_discount_options(raw)
+        self.assertEqual([(x["percent"], x["name"]) for x in d],
+                         [(0, "Bilet normalny"), (37, "Uczeń (do 24 lat)"), (51, "Student (do 26 lat)"),
+                          (51, "Doktorant (do 35 lat)"), (100, "Dziecko do lat 4")])
+        self.assertEqual(flow.pick_option(raw, "Student")[0], "51%Student (do 26 lat)")
+        self.assertEqual(flow.pick_option(raw, "Student (do 26 lat)")[0], "51%Student (do 26 lat)")
+        self.assertEqual(flow.pick_option(raw, "Bilet normalny")[0], "0% Bilet normalny")
+        none, found = flow.pick_option(raw, "do")  # zbyt ogólne: kilka pasujących
+        self.assertIsNone(none)
+        self.assertGreater(len(found), 1)
+        self.assertEqual(flow.pick_option(raw, "Senior"), (None, []))
+
+    def test_seat_ranges_and_group_summary(self):
+        self.assertEqual(flow.parse_seat_numbers("85–86"), ["85", "86"])
+        self.assertEqual(flow.parse_seat_numbers("12, 14"), ["12", "14"])
+        self.assertEqual(flow.parse_seat_numbers("35"), ["35"])
+        text = ("Poznań Główny - Wrocław Główny\nOdjazd:\npiątek, 14 maja 2027, 12:10\nTaniej z bliskimi\n88,00 zł\n"
+                "A-Cena bazowa: 2 × Student 51%\nKlasa\n7 (Wagon bezprzedziałowy)\n85–86 (Okno i Okno)\n"
+                "Do zapłaty\n88,00 zł\nZapłać za bilet")
+        s = flow.parse_summary_lines(pages_lines(text))
+        self.assertEqual((s["passengers"], s["fare"], s["total_pln"]), (2, "student", "88.00"))
+        self.assertEqual([(x["coach"], x["seat"], x["seat_side"]) for x in s["seats"]], [("7", "85", "window"), ("7", "86", "window")])
+
+    def test_mixed_fares_and_separate_coaches(self):
+        text = ("1 × Student 51%\n1 × Bilet normalny\nKlasa\n3 (Wagon przedziałowy)\n12 (Okno)\n4 (Wagon bezprzedziałowy)\n41 (Korytarz)\n"
+                "Do zapłaty\n80,00 zł")
+        s = flow.parse_summary_lines(pages_lines(text))
+        self.assertEqual((s["passengers"], s["fare"]), (2, "mixed"))
+        self.assertEqual([(x["coach"], x["coach_layout"], x["seat_side"]) for x in s["seats"]],
+                         [("3", "compartment", "window"), ("4", "open_plan", "aisle")])
+
+    def test_train_without_seat_reservation(self):
+        text = ("Leszno - Poznań Główny\nOdjazd:\nsobota, 15 maja 2027, 08:14\nTaryfa Województwa Wielkopolskiego\n"
+                "Pociąg bez rezerwacji miejsc.\nPASAŻER\nPokaż zniżki\nAnna Kowalska\nWybierz metodę płatności\nKonto KOLEO\n"
+                "Do zapłaty\n7,74 zł")
+        s = flow.parse_summary_lines(pages_lines(text))
+        self.assertEqual((s["seat_selection"], s["passengers"], s["seats"], s["fares"], s["total_pln"]), (False, 1, [], [], "7.74"))
+        self.assertNotIn("Kowalska", str(s))
+        g = flow.parse_summary_lines(pages_lines("PASAŻEROWIE\nPokaż zniżki\nAnna K\nJan N\nWybierz metodę płatności\nDo zapłaty\n10,00 zł"))
+        self.assertEqual((g["passengers"], g["seat_selection"]), (2, True))
+
+    def test_unknown_fare_label_is_not_guessed(self):
+        s = flow.parse_summary_lines(pages_lines("1 × Uczeń 37%\nDo zapłaty\n10,00 zł"))
+        self.assertEqual((s["passengers"], s["fare"]), (1, "mixed"))
+        self.assertEqual(s["fares"][0]["label"], "Uczeń 37%")
+
+
+def pages_lines(text):
+    import pages
+    return pages.lines_of(text)
+
+
+TICKET_PAGE = """0,50 zł
+Wróć
+Twój plan podróży
+12:10
+POZNAŃ GŁÓWNY
+14:55
+WROCŁAW GŁÓWNY
+WA000000001
+Kod awaryjny
+0000
+Anna Kowalska
+Bilet ważny łącznie z dokumentem potwierdzającym tożsamość
+Wystawiono dnia: 20:30 01.03.2027
+Płatność przelewem
+PKP Intercity S.A.
+Oferta:
+1 PRZEJAZD TAM 0 NORMAL.
+Ważny od 12:10 14.05.2027 do 14:55 14.05.2027
+Klasa 2
+IC
+Przewoźnik PKP Intercity S.A.
+170 km
+J-Promo III: 1×51% STU/DOK [99]
+Opłata za przejazd: 48.50 zł
+Pociąg: IC 12345 Przykład (P1)
+Wagon: 7 Wagon bezprzedziałowy
+1 miejsce do siedzenia: 52 OKNO
+Numer referencyjny: 123456789
+"""
+ACTIVE = {"text": "Poznań Główny - Wrocław Główny\nOdjazd:\npiątek, 14 maja 2027, 12:10\nIC 12345 PRZYKŁAD (P1)\n→\nWrocław Nadodrze\n"
+                  "12:10 Poznań Główny\n14:55 Wrocław Główny\n7\n52\nSzczegóły biletu\nWydrukuj\nZwróć",
+          "ticket_href": "/ticket/123456789", "summary_href": None, "actions": ["Szczegóły biletu", "Zwróć"]}
+RETURNED = {"text": "Gdańsk Główny - Poznań Główny\nOdjazd:\nwtorek, 3 sierpnia, 11:05\nIC 4321 WZORZEC\n11:05 Gdańsk Główny\n"
+                    "14:20 Poznań Główny\n6\n85\nBilet został zwrócony\nTwoje konto KOLEO zostało doładowane kwotą zwrotu",
+            "ticket_href": None, "summary_href": None, "actions": []}
+UNPAID = {"text": "Poznań Główny - Leszno\nOdjazd:\nsobota, 15 maja 2027, 08:14\nPR 99999\n08:14 Poznań Główny\n08:58 Leszno\n"
+                  "Bilet nieopłacony\nDokonaj płatności", "ticket_href": None, "summary_href": "/summary/777", "actions": ["Dokonaj płatności"]}
+
+
+class Tickets(unittest.TestCase):
+    def test_cards(self):
+        a, r, u = (flow.parse_ticket_card(c) for c in (ACTIVE, RETURNED, UNPAID))
+        self.assertEqual((a["ticket_id"], a["date_iso"], a["departure"], a["train"], a["coach"], a["seats"], a["status"], a["continues_to"]),
+                         ("123456789", "2027-05-14", "12:10", "IC 12345 PRZYKŁAD (P1)", "7", ["52"], "ok", "Wrocław Nadodrze"))
+        self.assertEqual((r["status"], r["ticket_id"], r["date_iso"], r["departure"]), ("returned", None, None, "11:05"))
+        self.assertEqual((u["status"], u["summary_id"], u["actions"]), ("unpaid", "777", ["Dokonaj płatności"]))
+        self.assertEqual(len(flow.parse_ticket_cards([ACTIVE, {"text": "nic"}, RETURNED])), 2)
+
+    def test_details_do_not_leak_codes_or_names(self):
+        d = flow.parse_ticket_page(TICKET_PAGE)
+        self.assertEqual((d["price_pln"], d["class"], d["train"], d["coach"], d["seats"], d["valid_from"], d["distance_km"]),
+                         ("48.50", 2, "IC 12345 Przykład (P1)", "7", "52 OKNO", "12:10 14.05.2027", "170"))
+        text = str(d)
+        for secret in ("WA000000001", "0000", "Kowalska", "123456789", "Kod awaryjny"):
+            self.assertNotIn(secret, text)
+
+    def test_ticket_id_validation_and_card_lookup(self):
+        for bad in ("../1", "12a", "", "1" * 13, "1;2"):
+            with self.assertRaises(ValueError):
+                flow._ticket_id(bad)
+        self.assertEqual(flow._ticket_id("123456789"), "123456789")
+        cards = flow.parse_ticket_cards([ACTIVE, RETURNED])
+        self.assertEqual(flow.card_of(cards, "123456789")["train"], "IC 12345 PRZYKŁAD (P1)")
+        self.assertIsNone(flow.card_of(cards, "1"))
+
+    def test_modal_amounts_and_deadline(self):
+        lines = ["Zwracasz bilet", "Zwrot biletu możliwy do 14 maja, 12:05", "Cena", "48,50\xa0zł", "Odstepne", "7,28\xa0zł", "Zwrot", "41,22\xa0zł"]
+        self.assertEqual(flow._amounts(lines), {"price_pln": "48.50", "fee_pln": "7.28", "refund_pln": "41.22"})
+        self.assertEqual(flow._deadline(lines), "14 maja, 12:05")
+        self.assertEqual(flow._deadline(["Wymiana biletu możliwa do 14 maja, 12:05"]), "14 maja, 12:05")
+
+    def test_names_are_validated_before_any_browser_work(self):
+        import asyncio
+        with self.assertRaises(ValueError):
+            asyncio.run(flow.change_names(None, "1", [("Anna", "Kowalska; DROP")], submit=False))
+        self.assertIsNotNone(flow.NAME_FIELD.fullmatch("Jan-Paweł"))
+        self.assertIsNone(flow.NAME_FIELD.fullmatch("x" * 41))
+
+
+class OpenRetries(unittest.IsolatedAsyncioTestCase):
+    """KOLEO przez Cloudflare zwraca czasem 502. Otwarcie strony ponawia i zgłasza czytelny błąd."""
+
+    class Resp:
+        def __init__(self, status):
+            self.status = status
+
+    class P:
+        def __init__(self, statuses):
+            self.statuses, self.calls, self.url = list(statuses), 0, "https://koleo.pl/"
+
+        async def goto(self, url, **k):
+            self.calls += 1
+            return OpenRetries.Resp(self.statuses.pop(0))
+
+        async def wait_for_selector(self, *a, **k):
+            return None
+
+    async def test_retries_then_succeeds(self):
+        from unittest.mock import patch
+        from browser import Session
+        page = self.P([502, 502, 200])
+        with patch("browser.asyncio.sleep", AsyncMock()):
+            await Session().open(page, "https://koleo.pl/my")
+        self.assertEqual(page.calls, 3)
+
+    async def test_gives_up_with_readable_error(self):
+        from unittest.mock import patch
+        from browser import KoleoError, Session
+        page = self.P([502, 503, 502])
+        with patch("browser.asyncio.sleep", AsyncMock()), self.assertRaises(KoleoError) as ctx:
+            await Session().open(page, "https://koleo.pl/my")
+        self.assertIn("502", str(ctx.exception))
+        self.assertEqual(page.calls, 3)

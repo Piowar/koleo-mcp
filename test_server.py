@@ -1,0 +1,420 @@
+"""Testy narzędzi MCP KOLEO. Nie otwierają przeglądarki i nie tworzą zamówień: przeglądarka jest atrapą."""
+import asyncio
+import sys
+import tempfile
+import unittest
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+import server
+
+CID = "11111111-2222-5333-9444-555555555555"
+REQUEST = dict(connection_id=CID, origin="Poznań Główny", destination="Wrocław Główny",
+               date_iso="2027-05-14", time_local="12:10", max_total_pln="48,50",
+               seat_side="window", coach_layout="open_plan", fare="student", seat_mode="preference")
+SUMMARY = {"status": "read", "total_pln": "48.50", "origin": "Poznań Główny", "destination": "Wrocław Główny",
+           "date_iso": "2027-05-14", "time_local": "12:10", "passengers": 1, "fare": "student", "class_number": 2,
+           "seats": [{"coach": "7", "seat": "52", "coach_layout": "open_plan", "seat_side": "window"}]}
+ROWS = [{"href": f"/connection/{CID}", "day": [2027, 5, 14], "text": "12:10\n14:55\n2h 44min\nBezpośrednie\nIC\nKup bilet\n48,50 zł"},
+        {"href": "/connection/55555555-4444-5333-9222-111111111111", "day": [2027, 5, 14],
+         "text": "19:12\n22:23\n3h 10min\n1 przesiadka\nIC\nIC\nKup bilet\n47,20 zł"}]
+
+
+class FakePage:
+    url = "about:blank"
+
+    async def evaluate(self, script, *a):
+        return ROWS
+
+    async def inner_text(self, selector):
+        return "120,00 zł\nPKP Poznań"
+
+    async def wait_for_function(self, *a, **k):
+        return None
+
+
+def fake_use(page):
+    @asynccontextmanager
+    async def use():
+        yield page
+    return use
+
+
+class Tools(unittest.IsolatedAsyncioTestCase):
+    async def test_search_runs_in_background_and_filters(self):
+        with patch.object(server.SESSION, "use", fake_use(FakePage())), patch.object(server.SESSION, "open", AsyncMock()) as op:
+            r = await server.koleo_search("Poznań Główny", "Wrocław Główny", "2027-05-14", "12:00", sort="price")
+            self.assertEqual(r["status"], "read")
+            self.assertEqual([c["price_pln"] for c in r["connections"]], ["47.20", "48.50"])
+            self.assertEqual(r["session"], "logged_in")
+            self.assertTrue(op.call_args.args[1].endswith("/rozklad-pkp/poznan-glowny/wroclaw-glowny/14-05-2027_12:00"))
+            r = await server.koleo_search("Poznań Główny", "Wrocław Główny", "2027-05-14", "12:00", max_total_pln="48,00")
+            self.assertEqual(len(r["connections"]), 1)
+            with self.assertRaises(ValueError):
+                await server.koleo_search("Poznań Główny", "Wrocław Główny", "2027-05-14", "12:00", limit=0)
+
+    def test_links_and_validation(self):
+        r = server.koleo_link("Sopot", "Poznań Główny", "2026-12-21", "17:00")
+        self.assertEqual(r["url"], "https://koleo.pl/rozklad-pkp/sopot/poznan-glowny/21-12-2026_17:00")
+        for args in [("../profil", "Sopot", "2026-12-21", "17:00"), ("Łódź", "Sopot", "2026-02-31", "17:00"),
+                     ("Łódź", "lodz", "2026-12-21", "17:00"), ("Łódź", "Sopot", "2026-12-21", "24:00")]:
+            with self.assertRaises(ValueError):
+                server.koleo_link(*args)
+        self.assertEqual(server.trip_url(CID), f"https://koleo.pl/connection/{CID}")
+        with self.assertRaises(ValueError):
+            server.trip_url("https://example.com")
+
+    def test_help_and_rail_dispatch(self):
+        self.assertEqual(server.koleo_help()["saldo"], "https://koleo.pl/my/finances")
+
+        async def fake(name, args):
+            return {"wynik": "ok"}
+        with patch.object(server, "upstream", fake):
+            self.assertEqual(asyncio.run(server.rail_read("find_stops", {"query": "Sopot"}))["wynik"], "ok")
+            for bad in (("purchase", {}), ("find_stops", {"email": "jan@example.com"})):
+                with self.assertRaises(ValueError):
+                    asyncio.run(server.rail_read(*bad))
+
+
+class Summary(unittest.TestCase):
+    def setUp(self):
+        self.r = server.checkout_plan(REQUEST)[1]
+
+    def test_matches(self):
+        out = server.compare_summary(self.r, SUMMARY)
+        self.assertTrue(out["matches_checked_fields"], out)
+
+    def test_detects_differences(self):
+        for change, expected in [({"total_pln": "48.51"}, "total_pln"), ({"fare": "normal"}, "fare"),
+                                 ({"time_local": "19:12"}, "time_local"), ({"destination": "Gdynia"}, "destination"),
+                                 ({"seats": [{**SUMMARY["seats"][0], "seat_side": "aisle"}]}, "seat_side"),
+                                 ({"seats": [{**SUMMARY["seats"][0], "coach_layout": "compartment"}]}, "coach_layout"),
+                                 ({"class_number": 1}, "class_number")]:
+            out = server.compare_summary(self.r, {**SUMMARY, **change})
+            self.assertIn(expected, out["differences"], (change, out))
+            self.assertFalse(out["matches_checked_fields"])
+
+    def test_missing_class_is_not_guessed(self):
+        out = server.compare_summary(self.r, {**SUMMARY, "class_number": None})
+        self.assertIn("class_number", out["unverified"])
+        self.assertTrue(server.compare_summary(self.r, {**SUMMARY, "class_number": None}, observed_class=2)["matches_checked_fields"])
+        self.assertIn("class_conflict", server.compare_summary(self.r, SUMMARY, observed_class=1)["differences"])
+
+    def test_two_seats_and_adjacent(self):
+        two = {**SUMMARY, "passengers": 2, "seats": [SUMMARY["seats"][0], {**SUMMARY["seats"][0], "seat": "36"}]}
+        r2 = server.checkout_plan({**REQUEST, "passengers": 2, "max_total_pln": "60"})[1]
+        self.assertTrue(server.compare_summary(r2, {**two, "total_pln": "51.88"})["matches_checked_fields"])
+        self.assertIn("seats", server.compare_summary(r2, {**two, "seats": [two["seats"][0], two["seats"][0]]})["differences"])
+        adj = server.checkout_plan({**REQUEST, "passengers": 2, "seat_mode": "adjacent", "coach": "7", "seat": "52",
+                                    "max_total_pln": "60"})[1]
+        self.assertIn("verify_adjacency_on_map", server.compare_summary(adj, {**two, "total_pln": "51.88"})["unverified"])
+
+
+class Groups(unittest.TestCase):
+    """Zakup dla kilku osób, ulgi i rodzaje wagonów."""
+
+    def test_names_set_passenger_count(self):
+        r = server.checkout_plan({**REQUEST, "passenger_names": ["Anna", "Jan"], "max_total_pln": "60"})[1]
+        self.assertEqual((r["passengers"], r["passenger_names"]), (2, ["Anna", "Jan"]))
+        with self.assertRaises(ValueError):
+            server.checkout_plan({**REQUEST, "passengers": 3, "passenger_names": ["Anna", "Jan"]})
+        with self.assertRaises(ValueError):
+            server.checkout_plan({**REQUEST, "passenger_names": ["Anna; DROP"]})
+
+    def test_seat_lists(self):
+        two = {**REQUEST, "passengers": 2, "max_total_pln": "60", "seat_mode": "specific"}
+        r = server.checkout_plan({**two, "seats": [{"coach": "7", "seat": "52"}, {"coach": "7", "seat": "53"}]})[1]
+        self.assertEqual([(x["coach"], x["seat"]) for x in r["seats"]], [("7", "52"), ("7", "53")])
+        for bad in ({"seats": [{"coach": "7", "seat": "52"}]},                      # za mało miejsc
+                    {"seats": [{"coach": "7", "seat": "52"}, {"coach": "7", "seat": "52"}]},  # powtórzone
+                    {"seat_mode": "preference", "seats": [{"coach": "7", "seat": "52"}, {"coach": "7", "seat": "53"}]},
+                    {}):                                                              # tryb specific bez numerów
+            with self.assertRaises(ValueError, msg=bad):
+                server.checkout_plan({**two, **bad})
+        self.assertEqual(server.checkout_plan({**REQUEST, "seat_mode": "specific", "coach": "7", "seat": "52"})[1]["seats"],
+                         [{"coach": "7", "seat": "52"}])
+
+    def test_group_summary_with_range_seats(self):
+        r = server.checkout_plan({**REQUEST, "passengers": 2, "max_total_pln": "90"})[1]
+        data = {**SUMMARY, "passengers": 2, "total_pln": "88.00", "fares": [{"count": 2, "label": "Student 51%", "fare": "student"}],
+                "seats": [{"coach": "7", "seat": "85", "coach_layout": "open_plan", "seat_side": "window"},
+                          {"coach": "7", "seat": "86", "coach_layout": "open_plan", "seat_side": "window"}]}
+        self.assertTrue(server.compare_summary(r, data)["matches_checked_fields"])
+        mixed = {**data, "fare": "mixed"}
+        self.assertIn("fare", server.compare_summary(r, mixed)["differences"])
+        self.assertTrue(server.compare_summary({**r, "fare": "any"}, mixed)["matches_checked_fields"])
+
+    def test_special_coach_cannot_be_verified_from_summary(self):
+        r = server.checkout_plan({**REQUEST, "coach_layout": "quiet"})[1]
+        out = server.compare_summary(r, SUMMARY)
+        self.assertIn("coach_layout_quiet", out["unverified"])
+        self.assertFalse(out["matches_checked_fields"])
+        self.assertIn("coach_layout", server.compare_summary(r, {**SUMMARY, "seats": [{**SUMMARY["seats"][0], "coach_layout": "compartment"}]})["differences"])
+
+    def test_side_and_layout_are_warnings_when_seats_were_picked(self):
+        r = server.checkout_plan({**REQUEST, "seat_mode": "map"})[1]
+        out = server.compare_summary(r, {**SUMMARY, "seats": [{**SUMMARY["seats"][0], "seat_side": "aisle"}]})
+        self.assertEqual((out["differences"], out["warnings"]), ([], ["seat_side"]))
+        self.assertTrue(out["matches_checked_fields"])
+
+    def test_train_without_reservation_needs_no_seat_or_class(self):
+        r = server.checkout_plan({**REQUEST, "fare": "any", "max_total_pln": "10", "coach_layout": "any", "seat_side": "any"})[1]
+        data = {"status": "read", "total_pln": "7.74", "origin": "Poznań Główny", "destination": "Wrocław Główny",
+                "date_iso": "2027-05-14", "time_local": "12:10", "passengers": 1, "fare": None, "seats": [],
+                "seat_selection": False, "class_number": None}
+        out = server.compare_summary(r, data)
+        self.assertTrue(out["matches_checked_fields"], out)
+        asked = server.checkout_plan({**REQUEST, "fare": "any", "max_total_pln": "10", "seat_mode": "specific", "coach": "3", "seat": "4"})[1]
+        self.assertIn("seats_requested_but_train_has_no_reservation", server.compare_summary(asked, data)["differences"])
+
+    def test_icon_hint_never_confirms_class(self):
+        r = server.checkout_plan(REQUEST)[1]
+        out = server.compare_summary(r, {**SUMMARY, "class_number": None, "class_icon_hint": 2})
+        self.assertIn("class_number", out["unverified"])
+        self.assertFalse(out["matches_checked_fields"])
+        out = server.compare_summary(r, {**SUMMARY, "class_number": None, "class_icon_hint": 1})
+        self.assertEqual((out["warnings"], "class_number" in out["unverified"]), (["class_icon_differs"], True))
+
+    def test_first_class_fare_difference_comes_with_a_note(self):
+        r = server.checkout_plan({**REQUEST, "class_number": 1, "max_total_pln": "300"})[1]
+        out = server.compare_summary(r, {**SUMMARY, "class_number": 1, "total_pln": "204.61", "fare": "normal"})
+        self.assertIn("fare", out["differences"])
+        self.assertTrue(out["notes"])
+        self.assertFalse(out["matches_checked_fields"])
+        same = server.compare_summary(r, {**SUMMARY, "class_number": 1})
+        self.assertEqual(same["notes"], [])
+
+    def test_class_conflict_between_steps_is_a_difference(self):
+        r = server.checkout_plan(REQUEST)[1]
+        self.assertIn("class_conflict", server.compare_summary(r, {**SUMMARY, "class_conflict": True})["differences"])
+
+
+class Extras(unittest.TestCase):
+    """Rower, pies i bagaż ponadwymiarowy."""
+
+    def check(self, request_extra, data_extra):
+        r = server.checkout_plan({**REQUEST, **request_extra})[1]
+        return server.compare_summary(r, {**SUMMARY, **data_extra})
+
+    def test_counts_default_to_zero_and_cannot_exceed_passengers(self):
+        r = server.checkout_plan(REQUEST)[1]
+        self.assertEqual((r.get("bikes"), r.get("dogs"), r.get("luggage")), (0, 0, 0))
+        self.assertEqual(server.checkout_plan({**REQUEST, "bikes": 1})[1]["bikes"], 1)
+        with self.assertRaises(ValueError):
+            server.checkout_plan({**REQUEST, "bikes": 2})
+        two = {**REQUEST, "passenger_names": ["Anna", "Jan"], "dogs": 2, "max_total_pln": "90"}
+        self.assertEqual(server.checkout_plan(two)[1]["dogs"], 2)
+
+    def test_summary_without_confirmation_leaves_extras_unverified(self):
+        out = self.check({"bikes": 1}, {})
+        self.assertIn("extras", out["unverified"])
+        self.assertFalse(out["matches_checked_fields"])
+
+    def test_confirmed_extras_match_or_differ(self):
+        shown = {"extras": {"bikes": 1, "dogs": 0, "luggage": 0}}
+        self.assertTrue(self.check({"bikes": 1}, shown)["matches_checked_fields"])
+        self.assertIn("extras", self.check({}, shown)["differences"])
+        self.assertIn("extras", self.check({"bikes": 1}, {"extras_conflict": True})["differences"])
+
+
+class Payment(unittest.IsolatedAsyncioTestCase):
+    """Płatność: tylko z Konta KOLEO, dwa kroki, jednorazowy token, kwota potwierdzona przez użytkownika."""
+
+    def setUp(self):
+        server.PENDING.clear()
+        self.page = FakePage()
+        self.stack = []
+        patches = [patch.object(server.SESSION, "use", fake_use(self.page)),
+                   patch.object(server, "profile", return_value=server.Preferences(pay_from_balance=True)),
+                   patch.object(server.flow, "read_summary", AsyncMock(return_value=SUMMARY)),
+                   patch.object(server.flow, "payment_state", AsyncMock(return_value={"balance_available": True, "methods": ["koleowallet"]})),
+                   patch.object(server.flow, "read_balance", AsyncMock(return_value="120.00")),
+                   patch.object(server.flow, "pay_from_balance", AsyncMock(return_value={"status": "paid", "paid": True}))]
+        self.mocks = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        self.pay = self.mocks[-1]
+
+    async def prepare(self, **extra):
+        return await server.koleo_prepare_payment(REQUEST, **extra)
+
+    async def test_disabled_by_default(self):
+        with patch.object(server, "profile", return_value=server.Preferences()):
+            self.assertEqual((await self.prepare())["status"], "pay_disabled")
+            with self.assertRaises(ValueError):
+                await server.koleo_pay_from_balance("x", "48.50")
+        self.pay.assert_not_called()
+
+    async def test_ready_then_pay_once(self):
+        r = await self.prepare(observed_class=None)
+        self.assertEqual(r["status"], "ready", r)
+        self.assertEqual((r["preview"]["total_pln"], r["balance_pln"]), ("48.50", "120.00"))
+        out = await server.koleo_pay_from_balance(r["token"], "48,50")
+        self.assertTrue(out["paid"])
+        self.pay.assert_awaited_once()
+        with self.assertRaises(ValueError):  # token jednorazowy
+            await server.koleo_pay_from_balance(r["token"], "48,50")
+        self.pay.assert_awaited_once()
+
+    async def test_preview_shows_extras(self):
+        summary = {**SUMMARY, "extras": {"bikes": 1, "dogs": 0, "luggage": 0}}
+        with patch.object(server.flow, "read_summary", AsyncMock(return_value=summary)):
+            r = await server.koleo_prepare_payment({**REQUEST, "bikes": 1})
+        self.assertEqual((r["status"], r["preview"]["extras"]), ("ready", summary["extras"]))
+
+    async def test_wrong_amount_does_not_pay_and_burns_token(self):
+        r = await self.prepare()
+        with self.assertRaises(ValueError):
+            await server.koleo_pay_from_balance(r["token"], "48.49")
+        self.pay.assert_not_called()
+        with self.assertRaises(ValueError):
+            await server.koleo_pay_from_balance(r["token"], "48.50")
+
+    async def test_balance_and_method_guards(self):
+        self.mocks[4].return_value = "48.49"
+        self.assertEqual((await self.prepare())["status"], "insufficient_balance")
+        self.mocks[4].return_value = None
+        self.assertEqual((await self.prepare())["status"], "insufficient_balance")
+        self.mocks[4].return_value = "120.00"
+        self.mocks[3].return_value = {"balance_available": False}
+        self.assertEqual((await self.prepare())["status"], "balance_method_missing")
+        self.assertEqual(server.PENDING, {})
+
+    async def test_not_ready_when_summary_differs(self):
+        self.mocks[2].return_value = {**SUMMARY, "total_pln": "60.00"}
+        r = await self.prepare()
+        self.assertEqual(r["status"], "not_ready")
+        self.assertIn("total_pln", r["differences"])
+        self.assertNotIn("token", r)
+
+    async def test_summary_changes_after_prepare(self):
+        r = await self.prepare()
+        self.mocks[2].return_value = {**SUMMARY, "seats": [{**SUMMARY["seats"][0], "seat": "40"}]}
+        out = await server.koleo_pay_from_balance(r["token"], "48.50")
+        self.assertEqual((out["status"], out["paid"]), ("changed", False))
+        self.pay.assert_not_called()
+
+    async def test_expired_token(self):
+        r = await self.prepare()
+        server.PENDING[r["token"]]["expires"] = 0
+        with self.assertRaises(ValueError):
+            await server.koleo_pay_from_balance(r["token"], "48.50")
+        self.pay.assert_not_called()
+
+    async def test_open_summary_needs_explicit_confirmation(self):
+        with self.assertRaises(ValueError):
+            await server.koleo_open_summary(REQUEST)
+
+
+class TicketOperations(unittest.IsolatedAsyncioTestCase):
+    """Zwrot i inne zmiany na biletach: potwierdzenia, jednorazowy token, brak zapisu bez zgody."""
+
+    def setUp(self):
+        server.REFUND_PENDING.clear()
+        snap = {"status": "read", "ticket_id": "123456789", "price_pln": "48.50", "fee_pln": "7.28", "refund_pln": "41.22",
+                "deadline": "14 maja, 12:05", "ticket": {"route": "A - B"}}
+        patches = [patch.object(server.flow, "refund_snapshot", AsyncMock(return_value=snap)),
+                   patch.object(server.flow, "refund_execute", AsyncMock(return_value={"status": "refunded", "refunded": True}))]
+        self.snapshot, self.execute = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+
+    async def test_preview_never_executes(self):
+        out = await server.koleo_refund_preview("123456789")
+        self.assertEqual((out["executed"], out["refund_pln"]), (False, "41.22"))
+        self.execute.assert_not_called()
+
+    async def test_refund_needs_exact_amount_and_token_is_single_use(self):
+        token = (await server.koleo_refund_preview("123456789"))["token"]
+        with self.assertRaises(ValueError):
+            await server.koleo_refund_ticket(token, "48.50")  # cena zamiast kwoty zwrotu
+        self.execute.assert_not_called()
+        with self.assertRaises(ValueError):  # token spalony po błędnej kwocie
+            await server.koleo_refund_ticket(token, "41.22")
+        token = (await server.koleo_refund_preview("123456789"))["token"]
+        out = await server.koleo_refund_ticket(token, "41,22")
+        self.assertTrue(out["refunded"])
+        self.execute.assert_awaited_once()
+        self.assertEqual(self.execute.await_args.args[1], "123456789")
+        with self.assertRaises(ValueError):
+            await server.koleo_refund_ticket(token, "41.22")
+        self.execute.assert_awaited_once()
+
+    async def test_expired_and_unknown_tokens(self):
+        token = (await server.koleo_refund_preview("123456789"))["token"]
+        server.REFUND_PENDING[token]["expires"] = 0
+        for bad in (token, "nieistnieje"):
+            with self.assertRaises(ValueError):
+                await server.koleo_refund_ticket(bad, "41.22")
+        self.execute.assert_not_called()
+
+    async def test_failed_preview_gives_no_token(self):
+        self.snapshot.return_value = {"status": "action_unavailable"}
+        out = await server.koleo_refund_preview("1")
+        self.assertNotIn("token", out)
+        self.assertEqual(server.REFUND_PENDING, {})
+
+    async def test_names_and_invoice_default_to_preview(self):
+        with patch.object(server, "STATE_FILE", Path(__file__)), \
+             patch.object(server.flow, "change_names", AsyncMock(return_value={"status": "preview"})) as names, \
+             patch.object(server.flow, "issue_invoice", AsyncMock(return_value={"status": "preview"})) as invoice:
+            await server.koleo_change_ticket_names("1", [server.PersonName(first_name="Anna", last_name="Nowak")])
+            self.assertFalse(names.await_args.args[3])
+            await server.koleo_change_ticket_names("1", [server.PersonName(first_name="Anna", last_name="Nowak")], confirm_change=True)
+            self.assertTrue(names.await_args.args[3])
+            await server.koleo_ticket_invoice("1")
+            self.assertFalse(invoice.await_args.args[2])
+            await server.koleo_ticket_invoice("1", confirm_issue="tak")  # tylko dokładnie True
+            self.assertFalse(invoice.await_args.args[2])
+            await server.koleo_ticket_invoice("1", confirm_issue=True)
+            self.assertTrue(invoice.await_args.args[2])
+
+
+class Preferences(unittest.TestCase):
+    def test_editable_and_isolated(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(server, "prefs_path", return_value=Path(td) / "preferences.json"):
+            self.assertEqual(server.get_preferences()["fare"], "normal")
+            self.assertFalse(server.get_preferences()["pay_from_balance"])
+            server.set_preferences(fare="normal", coach_position="rear", pay_from_balance=True)
+            got = server.get_preferences()
+            self.assertEqual((got["fare"], got["coach_position"], got["seat_side"], got["pay_from_balance"]),
+                             ("normal", "rear", "any", True))
+            server.set_preferences(reset=True)
+            self.assertEqual((server.get_preferences()["fare"], server.get_preferences()["pay_from_balance"]), ("normal", False))
+
+    def test_remember_wagon_per_segment(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(server, "prefs_path", return_value=Path(td) / "preferences.json"):
+            self.assertIsNone(server.wagon_note()["saved"])
+            r = server.wagon_note("save", "IC 12345 · 14.05 · Poznań–Wrocław", "9", ["9", "6", "2"], "verified")
+            self.assertEqual(r["saved"]["position"], "front")
+            self.assertFalse(server.wagon_note()["saved"]["reservation_verified"])
+
+
+class Stdio(unittest.IsolatedAsyncioTestCase):
+    async def test_roundtrip(self):
+        params = StdioServerParameters(command=sys.executable, args=[str(Path(server.__file__))])
+        async with stdio_client(params) as (r, w), ClientSession(r, w) as c:
+            await c.initialize()
+            names = {t.name for t in (await c.list_tools()).tools}
+            self.assertEqual(names, {
+                "koleo_login", "koleo_link", "koleo_trip", "koleo_help", "koleo_station", "rail_read", "rail_catalog",
+                "rank_seats", "prepare_checkout", "get_preferences", "set_preferences", "seat_window", "wagon_note",
+                "koleo_search", "koleo_open_station", "koleo_read_view", "koleo_account", "koleo_start_checkout",
+                "koleo_open_summary", "koleo_check_summary", "koleo_choose_seat", "koleo_ticket_options",
+                "koleo_prepare_payment", "koleo_pay_from_balance", "koleo_passengers", "koleo_discounts", "koleo_add_passenger", "koleo_my_tickets", "koleo_ticket_details",
+                "koleo_refund_preview", "koleo_refund_ticket", "koleo_exchange_preview", "koleo_change_ticket_names", "koleo_ticket_invoice"})
+            o = await c.call_tool("koleo_station", {"station": "Łódź Fabryczna", "board": "odjazdy"})
+            self.assertEqual(o.structuredContent["url"], "https://koleo.pl/dworzec-pkp/lodz-fabryczna/odjazdy")
+            o = await c.call_tool("koleo_ticket_options", {"action": "refund", "carrier": "PKP IC", "price_pln": "48.50"})
+            self.assertEqual(o.structuredContent["estimated_refund_pln"], "41.22")
+            o = await c.call_tool("koleo_pay_from_balance", {"token": "nieistnieje", "confirm_total_pln": "1"})
+            self.assertTrue(o.isError)
+
+
+if __name__ == "__main__":
+    unittest.main()

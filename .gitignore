@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+# sesja KOLEO i preferencje nigdy nie trafiają do repozytorium
+state.json
+preferences.json
