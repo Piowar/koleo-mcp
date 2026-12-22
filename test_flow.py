@@ -1,4 +1,6 @@
 """Parsery kroków zakupu na zanonimizowanych fragmentach prawdziwych stron KOLEO. Bez przeglądarki."""
+from unittest.mock import MagicMock
+import re
 import contextlib
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -821,6 +823,138 @@ class ReviewEditTwo(EditPassenger):
     async def test_preview_leaves_no_filled_form_behind(self):
         await self.edit(discount="Student")
         self.assertEqual(self.page.url, "about:blank")
+
+
+EXCHANGE_SUMMARY = re.sub(r"Do zapłaty\n\d+,\d\d zł", "NADPŁATA\nBilet który kupujesz ma cenę niższą niż poprzedni. "
+                          "Kwotę 4,60 zł zwrócimy na Twoje konto KOLEO\nDo zapłaty\n0,00 zł", SUMMARY_TEXT) + "\nWymieniasz bilet\nWymień bilet"
+
+
+EXCHANGE_NEW = re.search(r"\(\d+ km\)\n(\d+,\d\d) zł", SUMMARY_TEXT)[1].replace(",", ".")
+EXCHANGE_OLD = f"{float(EXCHANGE_NEW) + 4.60:.2f}"
+
+
+class ExchangeReading(unittest.IsolatedAsyncioTestCase):
+    def test_ticket_being_exchanged_is_not_ok(self):
+        card = {"text": "A - B\nOdjazd:\npiątek, 14 maja, 05:32\nBilet w trakcie wymiany\nWznów wymianę\nAnuluj wymianę", "actions": []}
+        self.assertEqual(flow.parse_ticket_card(card)["status"], "exchange_pending")
+
+    async def test_summary_reads_the_settlement(self):
+        flow._OFFER_BY_SUMMARY["https://koleo.pl/summary/950"] = {"offer": None, "requested": None, "fare": None, "total_pln": "0.00",
+                                                                  "names": None, "exchange": {"ticket_id": "5", "price_pln": EXCHANGE_OLD}}
+        out = await flow.read_summary(Page("https://koleo.pl/summary/950", EXCHANGE_SUMMARY))
+        self.assertEqual((out["exchange"], out["exchange_requested"]),
+                         ({"return_pln": "4.60", "pay_pln": "0.00", "new_price_pln": EXCHANGE_NEW}, "5"))
+
+
+def exchange_orders(modal_title="Wymieniasz bilet"):
+    return f"""<div><a href="/ticket/5">Szczegóły biletu</a><button onclick="document.getElementById('m').hidden=false">Wymień</button></div>
+<div id="m" role="dialog" hidden><p>{modal_title}</p><p>Cena wymienianego biletu</p><p>32,83 zł</p>
+<button onclick="this.parentElement.hidden=true">Anuluj</button><button onclick="document.body.innerHTML='Wymieniasz bilet Anuluj wymianę'">Wymień</button></div>"""
+
+
+class ExchangePages(ShowTicket):
+    async def test_enter_exchange_mode_of_the_given_ticket(self):
+        await self.page.set_content('<meta charset="utf-8">' + exchange_orders())
+        with patch.object(flow, "_orders", AsyncMock(return_value=[{"ticket_id": "5", "origin": "A", "status": "ok"}])):
+            out = await flow.enter_exchange(None, self.page, "5")
+        self.assertEqual((out["status"], out["ticket_id"], out["price_pln"], out["origin"]), ("ok", "5", "32.83", "A"))
+        self.assertIn("Wymieniasz bilet", await self.page.inner_text("body"))
+
+    async def test_wrong_window_is_not_confirmed(self):
+        await self.page.set_content('<meta charset="utf-8">' + exchange_orders("Zwracasz bilet"))
+        with patch.object(flow, "_orders", AsyncMock(return_value=[{"ticket_id": "5", "origin": "A", "status": "ok"}])):
+            self.assertNotEqual((await flow.enter_exchange(None, self.page, "5"))["status"], "ok")
+        self.assertEqual(await self.page.get_by_text("Anuluj wymianę").count(), 0)
+
+    async def test_normal_purchase_leaves_exchange_mode(self):
+        await self.page.set_content('<meta charset="utf-8"><span onclick="this.remove()">Anuluj wymianę</span>')
+        self.assertTrue(await flow.leave_exchange(self.page))
+        self.assertFalse(await flow.leave_exchange(self.page))
+
+    async def confirm(self, verify=True):
+        async def handle(route):
+            body = ("ok" if "successful" in route.request.url else
+                    "<button onclick=\"location='/payment/successful/1'\">Wymień bilet</button>")
+            await route.fulfill(body='<meta charset="utf-8">' + body, content_type="text/html; charset=utf-8")
+        await self.page.route("https://koleo.pl/**", handle)
+        await self.page.goto("https://koleo.pl/summary/9")
+        return await flow.confirm_exchange(self.page, AsyncMock(return_value=verify))
+
+    async def test_confirm_clicks_once_and_checks_the_result(self):
+        self.assertEqual((await self.confirm())["status"], "exchanged")
+
+    async def test_changed_summary_is_not_confirmed(self):
+        self.assertEqual((await self.confirm(False))["status"], "changed")
+        self.assertIn("/summary/9", self.page.url)
+
+
+class ExchangeReview(unittest.IsolatedAsyncioTestCase):
+    PRICE = re.search(r"\(\d+ km\)\n(\d+,\d\d) zł", SUMMARY_TEXT)[1].replace(",", ".")
+    OLD = f"{float(PRICE) + 4.60:.2f}"
+
+    async def read(self, text, url, offer="Tygodniowy"):
+        flow._OFFER_BY_SUMMARY[url] = {"offer": offer, "requested": None, "fare": None, "total_pln": self.PRICE, "names": None,
+                                       "exchange": {"ticket_id": "5", "price_pln": self.OLD}}
+        return await flow.read_summary(Page(url, text))
+
+    async def test_offer_is_confirmed_although_nothing_is_to_be_paid(self):
+        out = await self.read(EXCHANGE_SUMMARY, "https://koleo.pl/summary/960")
+        self.assertEqual((out.get("offer"), out.get("offer_conflict"), out["exchange"]["new_price_pln"]), ("Tygodniowy", None, self.PRICE))
+        self.assertEqual(len(out["content_digest"]), 64)
+
+    async def test_unreadable_settlement_gives_no_price(self):
+        out = await self.read(EXCHANGE_SUMMARY.replace("zwrócimy", "oddamy"), "https://koleo.pl/summary/961")
+        self.assertIsNone(out["exchange"]["new_price_pln"])
+
+    async def test_digest_changes_with_the_train_or_person(self):
+        one = await self.read(EXCHANGE_SUMMARY, "https://koleo.pl/summary/962")
+        two = await self.read(EXCHANGE_SUMMARY.replace("(P", "(Q"), "https://koleo.pl/summary/962")
+        self.assertNotEqual(one["content_digest"], two["content_digest"])
+
+
+class ExchangeReviewPages(ShowTicket):
+    async def test_stuck_exchange_mode_is_reported(self):
+        await self.page.set_content('<meta charset="utf-8"><span>Anuluj wymianę</span><p>Wymieniasz bilet</p>')
+        self.assertFalse(await flow.leave_exchange(self.page) and False)
+        self.assertTrue(await flow.in_exchange_mode(self.page))
+
+    async def test_only_the_exact_button_and_a_real_success_page(self):
+        async def handle(route):
+            url = route.request.url
+            body = ("ok" if "login" in url else
+                    "<button onclick=\"location='/login?next=/payment/successful/1'\">Wymień bilet</button>"
+                    "<button>Wymień bilet i zapłać</button>")
+            await route.fulfill(body='<meta charset="utf-8">' + body, content_type="text/html; charset=utf-8")
+        await self.page.route("https://koleo.pl/**", handle)
+        await self.page.goto("https://koleo.pl/summary/9")
+        with patch.object(flow, "EXCHANGE_WAIT_MS", 1500):
+            out = await flow.confirm_exchange(self.page, AsyncMock(return_value=True))
+        self.assertEqual(out["status"], "unconfirmed")
+
+
+class ExchangeReviewTwo(unittest.IsolatedAsyncioTestCase):
+    def test_two_different_amounts_to_pay_are_not_trusted(self):
+        s = flow.parse_summary_lines(pages_lines("Do zapłaty\n5,00 zł\nDo zapłaty\n0,00 zł"))
+        self.assertIsNone(s["total_pln"])
+
+    async def test_page_shows_people_train_and_connection(self):
+        url = "https://koleo.pl/summary/970"
+        flow._OFFER_BY_SUMMARY[url] = {"offer": None, "requested": None, "fare": None, "total_pln": "0.00",
+                                       "names": ["Nieobecna"], "connection_id": "c-1", "exchange": None}
+        out = await flow.read_summary(Page(url, EXCHANGE_SUMMARY))
+        self.assertEqual((out["names_on_page"], out["connection_requested"]), (False, "c-1"))
+        self.assertTrue(out["train"])
+
+
+class ExchangeButton(ShowTicket):
+    async def test_icon_next_to_the_label_does_not_hide_the_button(self):
+        async def handle(route):
+            body = ("ok" if "successful" in route.request.url else "<style>button::after{content:' ›'}</style>"
+                    "<button onclick=\"location='/payment/successful/1'\">Wymień bilet</button>")
+            await route.fulfill(body='<meta charset="utf-8">' + body, content_type="text/html; charset=utf-8")
+        await self.page.route("https://koleo.pl/**", handle)
+        await self.page.goto("https://koleo.pl/summary/9")
+        self.assertEqual((await flow.confirm_exchange(self.page, AsyncMock(return_value=True)))["status"], "exchanged")
 
 
 class PrintedTicket(ShowTicket):

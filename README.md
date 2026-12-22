@@ -69,6 +69,15 @@ tylko podgląd. Edycja nie obejmuje właściciela konta, a usuwania pasażerów 
 Pola `bikes`, `dogs`, `luggage` (domyślnie 0, najwyżej po jednym na pasażera). `luggage` to tylko **bagaż
 ponadwymiarowy**. Dopłata musi się mieścić w `max_total_pln`. Licznik w KOLEO nie gwarantuje wolnego miejsca na rower.
 
+## Wymiana biletu
+
+1. `koleo_start_checkout` z `exchange_ticket_id` (nowy bilet od tej samej stacji wyjazdu, ta sama liczba osób).
+2. `koleo_choose_seat`, potem `koleo_open_summary` (tworzy rezerwację i nieopłacony wpis; stary bilet ma wtedy status
+   `exchange_pending`, a niedokończona rezerwacja wygasa po kilkunastu minutach).
+3. `koleo_prepare_exchange` (podgląd i token), potem `koleo_confirm_exchange` z kwotą zwrotu. **Nieodwracalne.**
+
+Obsługiwana jest wymiana na tańszy lub równy bilet. Wymiany z dopłatą serwer nie wykonuje, a wymiany biletu z rowerem, psem lub bagażem może nie rozpoznać i wtedy odmówi.
+
 ## Preferencje
 
 `set_preferences` zapisuje domyślne wartości, których używa zakup i pokazywanie biletu, gdy ich nie podasz. To, co
@@ -121,7 +130,7 @@ Testy używają przeglądarki bez okna i nie łączą się z KOLEO. Dane w testa
 * Zwrot, zmiana nazwisk, faktura oraz dodanie i edycja pasażera były sprawdzone tylko jako podgląd, bez zapisu.
 * Wybór oferty sprawdzono na żywo do Opcji podróży. Płatności z wybraną ofertą, zakupu z taryfą `pupil` ani zakupu
   z przesiadką nie sprawdzono.
-* Wymiana biletu nie jest zautomatyzowana (tylko podgląd).
+* Wymiana z dopłatą nie jest obsługiwana; wymianę z przesiadką i dla grupy nie sprawdzono na żywo.
 
 ## Znane problemy (jeszcze niepoprawione)
 
@@ -136,3 +145,6 @@ Testy używają przeglądarki bez okna i nie łączą się z KOLEO. Dane w testa
 * `koleo_choose_seat(mode="auto")` bez `request` bierze aktualne preferencje i jedną osobę, a nie wartości rozpoczętego
   zakupu. Przekazuj `request`.
 * Jeśli w `passenger_names` podasz imię z nazwiskiem, `koleo_check_summary` i odczyt Podsumowania zwrócą je w całości.
+* Wymiana: pasażera sprawdza się po imieniu jako fragmencie tekstu („Jan” pasuje do „Janina”), więc zobacz osobę w KOLEO.
+* Wymiana: na pociągu bez rezerwacji miejsc klasa nie jest porównywana, a nowy bilet z przesiadką i dwiema rezerwacjami
+  zostanie odrzucony.

@@ -7,6 +7,7 @@ Płatność jest wyłącznie z Konta KOLEO (radio „koleowallet”).
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from decimal import Decimal
 import re
@@ -188,6 +189,16 @@ def parse_departure(text: str | None) -> tuple[str | None, str | None]:
 async def start(session, page, r: dict) -> dict:
     """Krok 1 i 2: kurs, osoba, ulga, Dalej do Opcji podróży, klasa i sposób wyboru miejsca."""
     url = f"{BASE}/connection/{r['connection_id']}"
+    _PENDING_ORDER.clear()
+    exchange = None
+    if r.get("exchange_ticket_id"):
+        exchange = await enter_exchange(session, page, r["exchange_ticket_id"])
+        if exchange["status"] != "ok":
+            return exchange
+        if pages.slug(exchange["origin"]) != pages.slug(r["origin"]):
+            await leave_exchange(page)
+            return {"status": "exchange_origin_mismatch", "required_origin": exchange["origin"],
+                    "note": "Nowy bilet musi być ważny od tej samej stacji wyjazdu."}
     await session.open(page, url, "text=Plan podróży")
     if "/login" in page.url:
         return {"status": "login_required", "next_step": "Sesja wygasła. Wywołaj koleo_login(start)."}
@@ -200,7 +211,15 @@ async def start(session, page, r: dict) -> dict:
                 return {"status": "not_ready", "note": "Strona kursu nie załadowała się. Nie ponawiaj zakupu automatycznie."}
             await session.open(page, url, "text=Plan podróży")
     await page.wait_for_timeout(800)
+    if exchange is None and await leave_exchange(page):
+        await session.open(page, url, "text=Plan podróży")
+        await page.wait_for_selector("text=Razem", timeout=20_000)
     text = await page.inner_text("body")
+    if exchange is None and "Wymieniasz bilet" in text:
+        return {"status": "exchange_mode_active",
+                "note": "KOLEO jest nadal w trybie wymiany. Anuluj wymianę w KOLEO i ponów. Nie przeszedłem dalej."}
+    if exchange and "Wymieniasz bilet" not in text:
+        return {"status": "exchange_mode_lost", "note": "KOLEO wyszło z trybu wymiany. Nie przeszedłem dalej."}
     conn = pages.connection_page(text)
     day, hhmm = parse_departure(conn.get("departure_text"))
     route = (conn.get("route") or "").split(" - ")
@@ -245,7 +264,10 @@ async def start(session, page, r: dict) -> dict:
     except Exception:
         return {"status": "not_ready", "connection": info, "note": "Nie udało się przejść do Opcji podróży."}
     await page.wait_for_timeout(700)
-    return await options_step(page, r, info)
+    out = await options_step(page, r, info)
+    if exchange and out.get("status") == "options":
+        _EXCHANGE_BY_OPTIONS[page.url] = {"ticket_id": exchange["ticket_id"], "price_pln": exchange["price_pln"]}
+    return out
 
 
 # --- krok 2: Opcje podróży ---------------------------------------------------------------------
@@ -615,10 +637,14 @@ async def open_summary(page, r: dict) -> dict:
     if (last.get("offer"), last.get("total_pln")) != (opts.get("offer"), opts.get("total_pln")):
         return {"status": "offer_unconfirmed", "offer_on_page": last.get("offer"),
                 "note": "Oferta lub kwota zmieniła się tuż przed przejściem dalej. Powtórz koleo_start_checkout."}
+    if await in_exchange_mode(page) != bool(r.get("exchange_ticket_id")):
+        return {"status": "exchange_mode_mismatch",
+                "note": "Tryb wymiany w KOLEO nie zgadza się z request. Nie utworzyłem rezerwacji. Powtórz koleo_start_checkout."}
     order = {"offer": opts.get("offer"), "requested": r.get("offer"), "fare": r.get("fare"), "total_pln": opts["total_pln"],
-             "names": r.get("passenger_names")}
+             "names": r.get("passenger_names"), "connection_id": r.get("connection_id"),
+             "exchange": _EXCHANGE_BY_OPTIONS.get(page.url) if r.get("exchange_ticket_id") else None}
     _PENDING_ORDER.clear()
-    _PENDING_ORDER.update(order)  # gdyby wpis powstał, a strona nie zdążyła się potwierdzić
+    _PENDING_ORDER.update({**order, "exchange": None})  # wymiany nie przypisujemy nieznanemu Podsumowaniu
     await button.click()
     try:
         await page.wait_for_url(SUMMARY_URL, timeout=25_000)
@@ -643,9 +669,10 @@ _EXTRAS_BY_SUMMARY: dict[str, dict] = {}
 _OFFER_BY_OPTIONS: dict[str, dict] = {}
 # Pola, które muszą być takie same przy starcie i przed Podsumowaniem (miejsca może zmienić koleo_choose_seat).
 STARTED_FIELDS = ("connection_id", "origin", "destination", "date_iso", "time_local", "passengers", "passenger_names",
-                  "fare", "class_number", "offer")
+                  "fare", "class_number", "offer", "exchange_ticket_id")
 _OFFER_BY_SUMMARY: dict[str, dict] = {}
 _PENDING_ORDER: dict = {}
+_EXCHANGE_BY_OPTIONS: dict[str, dict] = {}
 # Wagon: numer i opis w nawiasie. Przy rowerze KOLEO opisuje go „Miejsce dla podróżnego z rowerem” (układ nieznany).
 COACH_RE = re.compile(r"^(\d{1,4}) \((Wagon (?:bezprzedziałowy|przedziałowy)|Miejsce dla [^)]+)\)$")
 COACH_LAYOUT = {"Wagon bezprzedziałowy": "open_plan", "Wagon przedziałowy": "compartment"}
@@ -670,6 +697,7 @@ def parse_seat_numbers(text: str) -> list[str]:
 def parse_summary_lines(lines: list[str]) -> dict:
     """Czysty parser tekstu Podsumowania (bez przeglądarki)."""
     out: dict = {"status": "read", "total_pln": None, "seats": [], "fares": []}
+    to_pay: set = set()
     coach = layout = None
     extra_keys = {label: key for key, label in EXTRAS.items()}
     bought: dict[str, int] = {}
@@ -684,7 +712,9 @@ def parse_summary_lines(lines: list[str]) -> dict:
         elif m:
             out["fares"].append({"count": int(m[1]), "label": m[2], "fare": fare_of(m[2])})
         if l == "Do zapłaty" and i + 1 < len(lines):
-            out["total_pln"] = pages.pln(re.fullmatch(pages.PRICE, lines[i + 1]))
+            amount = pages.pln(re.fullmatch(pages.PRICE, lines[i + 1]))
+            to_pay.add(amount)
+            out["total_pln"] = amount if len(to_pay) == 1 else None  # sprzeczne kwoty = brak kwoty
         c = COACH_RE.match(l)
         # opis „Miejsce dla …” oznacza wagon tylko wtedy, gdy pod nim stoi wiersz miejsc; inaczej opisuje miejsce
         following = SEATS_RE.match(lines[i + 1]) if c and i + 1 < len(lines) else None
@@ -723,7 +753,8 @@ async def read_summary(page) -> dict:
     if not SUMMARY_URL.match(page.url):
         return {"status": "not_summary_page"}
     await page.wait_for_selector("text=Do zapłaty", timeout=10_000)
-    out = parse_summary_lines(pages.lines_of(await page.inner_text("body")))
+    body = await page.inner_text("body")
+    out = parse_summary_lines(pages.lines_of(body))
     icon = await _summary_class_icon(page)
     known = _CLASS_BY_SUMMARY.get(page.url)
     # Klasę potwierdza tylko krok Opcje podróży tego samego zakupu. Ikona to wskazówka (oparta na dwóch obserwacjach
@@ -736,18 +767,35 @@ async def read_summary(page) -> dict:
         _OFFER_BY_SUMMARY[page.url] = dict(_PENDING_ORDER)
         _PENDING_ORDER.clear()
     offer = _OFFER_BY_SUMMARY.get(page.url)
+    old = (offer or {}).get("exchange") or {}
+    price = out.get("total_pln")
+    if "Wymieniasz bilet" in body:
+        out["exchange"] = parse_exchange(body, price, old.get("price_pln"))
+        price = out["exchange"]["new_price_pln"]
+        # odcisk treści zamówienia (pociąg, miejsca, osoby) bez wypisywania danych osób
+        start = body.find("Odjazd:")
+        out["content_digest"] = hashlib.sha256(" ".join(body[max(start, 0):].split()).encode()).hexdigest()
+    out["train"] = next((l for l in pages.lines_of(body) if TRAIN_RE.match(l)), None)
+    if out["train"] is None:  # w Podsumowaniu przewoźnik i numer bywają w osobnych wierszach
+        m = re.search(r"\b(\d{3,6} [A-ZĄĆĘŁŃÓŚŹŻ][^\n]*)", body)
+        out["train"] = m[1].strip() if m else None
     if offer:
         out["offer_requested"] = offer.get("requested")
         out["fare_requested"] = offer.get("fare")
         out["names_requested"] = offer.get("names")
+        out["connection_requested"] = offer.get("connection_id")
+        folded = " ".join(body.split()).casefold()
+        out["names_on_page"] = all(n.split()[0].casefold() in folded for n in offer.get("names") or [])
+    if offer:
+        out["exchange_requested"] = old.get("ticket_id")
     if offer and offer["offer"]:
-        if out["total_pln"] == offer["total_pln"]:
+        if price == offer["total_pln"]:
             out["offer"] = offer["offer"]
         else:
             out["offer_conflict"] = True
     extras = _EXTRAS_BY_SUMMARY.get(page.url)
     if extras:
-        if out["total_pln"] == extras["total_pln"] and out.get("extras", extras["counts"]) == extras["counts"]:
+        if price == extras["total_pln"] and out.get("extras", extras["counts"]) == extras["counts"]:
             if "extras" not in out:
                 out["extras"], out["extras_source"] = extras["counts"], "options_step"
         else:
@@ -1120,6 +1168,84 @@ def _card_legs(rest: list[str]) -> list[dict]:
     return legs
 
 
+# --- wymiana ---------------------------------------------------------------------------------------
+async def enter_exchange(session, page, ticket_id: str) -> dict:
+    """Moje bilety -> Wymień: włącza w KOLEO tryb „Wymieniasz bilet”. Sam z siebie niczego nie wymienia."""
+    tid = _ticket_id(ticket_id)
+    card = card_of(await _orders(session, page, False), tid)
+    modal = await _open_action_modal(page, tid, "Wymień")
+    if modal["status"] != "modal":
+        return modal
+    if "Wymieniasz bilet" not in modal["lines"] or card is None:
+        await _cancel_modal(page)
+        return {"status": "unexpected_window", "note": "Okno wymiany nie wygląda jak oczekiwane, nic nie zrobiłem."}
+    await _modal_button(page, "Wymień")
+    await page.wait_for_selector("text=Anuluj wymianę", timeout=20_000)
+    return {"status": "ok", "ticket_id": tid, "price_pln": _amounts(modal["lines"])["price_pln"], "origin": card["origin"]}
+
+
+async def leave_exchange(page) -> bool:
+    """Zakup nie może przypadkiem iść jako wymiana: tryb zostaje w karcie przeglądarki, więc go wyłączamy."""
+    cancel = page.get_by_text("Anuluj wymianę", exact=True)
+    if not await cancel.count() or not await cancel.first.is_visible():
+        return False
+    await cancel.first.click(timeout=6_000)
+    await page.wait_for_timeout(1500)
+    return True
+
+
+async def in_exchange_mode(page) -> bool:
+    return "Wymieniasz bilet" in str(await page.inner_text("body"))
+
+
+async def pending_exchange(session, ticket_id: str) -> bool:
+    """Czy KOLEO oznaczyło właśnie ten bilet (i tylko ten) jako „w trakcie wymiany”. Osobna karta, więc Podsumowanie zostaje."""
+    context = await session.side_context()
+    try:
+        async with read_only(context):
+            tickets = await _orders(session, await context.new_page(), False)
+    finally:
+        await context.close()
+    return [t["ticket_id"] for t in tickets if t["status"] == "exchange_pending"] == [ticket_id]
+
+
+def parse_exchange(text: str, pay_pln: str | None, old_price_pln: str | None) -> dict:
+    m = re.search(r"Kwotę\s+(\d+,\d{2})\s*zł\s+zwrócimy", text.replace("\xa0", " "))
+    back = m[1].replace(",", ".") if m else None
+    # cenę nowego biletu czytamy ze strony i sprawdzamy z rozliczeniem; niezgodność lub nieznany komunikat = brak ceny
+    prices = re.findall(r"\(\d+ km\)\s*\n\s*(\d+,\d{2})\s*zł", text.replace("\xa0", " "))
+    new = f"{sum(Decimal(p.replace(',', '.')) for p in prices):.2f}" if prices else None
+    if new and (not old_price_pln or pay_pln is None
+                or Decimal(old_price_pln) - Decimal(back or "0") + Decimal(pay_pln) != Decimal(new)):
+        new = None
+    return {"return_pln": back, "pay_pln": pay_pln, "new_price_pln": new}
+
+
+EXCHANGE_WAIT_MS = 30_000
+
+
+async def confirm_exchange(page, verify) -> dict:
+    """Jedno kliknięcie „Wymień bilet” po ostatnim sprawdzeniu. Nieodwracalne, więc bez ponawiania."""
+    button = page.locator("button").filter(has_text=re.compile(r"^\s*Wymień bilet\s*$"))  # sam napis, bez ikon z CSS
+    if not SUMMARY_URL.match(page.url) or await button.count() != 1:
+        return {"status": "not_exchange_summary", "exchanged": False}
+    element = await button.element_handle()  # klikamy dokładnie ten przycisk, który sprawdziliśmy
+    await element.click(trial=True, timeout=6_000)
+    if not await verify():
+        return {"status": "changed", "exchanged": False, "note": "Podsumowanie zmieniło się. Nie wymieniono."}
+    try:
+        await element.click(timeout=1_500)
+    except Exception:
+        return {"status": "unconfirmed", "exchanged": None,
+                "note": "Przycisk zmienił się w trakcie. Nie ponawiaj. Sprawdź Moje bilety i saldo."}
+    try:
+        await page.wait_for_url(re.compile(r"^https://koleo\.pl/payment/successful/\d+"), timeout=EXCHANGE_WAIT_MS)
+    except Exception:
+        return {"status": "unconfirmed", "exchanged": None,
+                "note": "Nie potwierdzono wyniku. Nie ponawiaj. Sprawdź Moje bilety i saldo."}
+    return {"status": "exchanged", "exchanged": True, "note": "Sprawdź nowy bilet w Moich biletach."}
+
+
 def parse_ticket_card(card: dict) -> dict | None:
     """Jeden kafelek z listy „Moje bilety”. Zwraca trasę, odjazd, pociąg, miejsca, status i dostępne akcje.
     Przy przesiadce train, coach, seats i continues_to opisują pierwszy odcinek, a wszystkie są w legs."""
@@ -1132,7 +1258,8 @@ def parse_ticket_card(card: dict) -> dict | None:
     first = legs[0]
     times = first["times"] if len(legs) == 1 else first["times"][:1] + legs[-1]["times"][-1:]
     status = ("unpaid" if "Bilet nieopłacony" in rest else "returned" if "Bilet został zwrócony" in rest
-              else "exchanged" if "Bilet został wymieniony" in rest else "ok")
+              else "exchanged" if "Bilet został wymieniony" in rest
+              else "exchange_pending" if "Bilet w trakcie wymiany" in rest else "ok")
     ticket = re.search(r"/ticket/(\d+)", card.get("ticket_href") or "")
     summary = re.search(r"/summary/(\d+)", card.get("summary_href") or "")
     route = lines[i].split(" - ")
@@ -1429,7 +1556,7 @@ async def exchange_preview(session, ticket_id: str) -> dict:
                 pass
             return {"status": "read", "ticket_id": tid, "price_pln": _amounts(lines)["price_pln"], "deadline": _deadline(lines),
                     "conditions": next((l for l in lines if l.startswith("Możesz wymienić")), None),
-                    "executed": False, "note": "Wymianę wykonuje się w KOLEO (wybór nowego połączenia i dopłata). Ten podgląd jej nie rozpoczyna."}
+                    "executed": False, "note": "Ten podgląd nie rozpoczyna wymiany. Robi ją koleo_start_checkout z exchange_ticket_id."}
 
 
 async def _modal_button(page, text: str, timeout: int = 6_000) -> None:

@@ -1,4 +1,6 @@
 """Testy narzędzi MCP KOLEO. Nie otwierają przeglądarki i nie tworzą zamówień: przeglądarka jest atrapą."""
+from unittest.mock import MagicMock
+import contextlib
 import asyncio
 import sys
 import tempfile
@@ -551,6 +553,81 @@ class PreferenceReviewTwo(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(server.checkout_plan(self.base)[1]["seats"])
 
 
+class Exchange(unittest.IsolatedAsyncioTestCase):
+    pending = True
+    later = None
+
+    def summary(self, **kw):
+        return {**SUMMARY, "total_pln": "0.00", "exchange": {"return_pln": "4.60", "pay_pln": "0.00", "new_price_pln": "28.23"},
+                "exchange_requested": "5", **kw}
+
+    def plan(self, **kw):
+        with patch.object(server, "profile", return_value=server.Preferences()):
+            return server.checkout_plan({**REQUEST, "exchange_ticket_id": "5", **kw})[1]
+
+    def test_nothing_to_pay_is_fine_only_for_an_exchange(self):
+        self.assertNotIn("total_pln", server.compare_summary(self.plan(max_total_pln="30"), self.summary())["differences"])
+        self.assertIn("total_pln", server.compare_summary(self.plan(max_total_pln="20"), self.summary())["differences"])
+        self.assertIn("exchange", server.compare_summary(self.plan(exchange_ticket_id="6"), self.summary())["differences"])
+        self.assertIn("exchange", server.compare_summary(self.plan(exchange_ticket_id=None), self.summary())["differences"])
+
+    async def flow_with(self, summary, confirm=None, amount="4,60"):
+        class S:
+            def use(self):
+                return contextlib.nullcontext_async(page)
+        page = MagicMock(url="https://koleo.pl/summary/9")
+
+        @contextlib.asynccontextmanager
+        async def use():
+            yield page
+        async def confirmed(page, verify):
+            return {"status": "exchanged" if await verify() else "changed"}
+        done = AsyncMock(side_effect=confirmed)
+        with patch.object(server.SESSION, "use", use), patch.object(server, "profile", return_value=server.Preferences()), \
+             patch.object(server.flow, "read_summary", AsyncMock(side_effect=[summary, self.later or summary])), \
+             patch.object(server.flow, "confirm_exchange", done), \
+             patch.object(server.flow, "pending_exchange", AsyncMock(return_value=self.pending)):
+            out = await server.koleo_prepare_exchange(server.Purchase(**{**REQUEST, "exchange_ticket_id": "5"}))
+            if out.get("status") != "ready":
+                return out, done
+            return await server.koleo_confirm_exchange(out["token"], amount), done
+
+    async def test_confirm_needs_the_same_amount(self):
+        with patch.object(server, "compare_summary", return_value={"matches_checked_fields": True}):
+            out, done = await self.flow_with(self.summary())
+            self.assertEqual(out["status"], "exchanged")
+            done.assert_awaited_once()
+            with self.assertRaises(ValueError):
+                await self.flow_with(self.summary(), amount="4,00")
+
+    async def test_change_after_the_preview_stops_the_exchange(self):
+        for change in ({"content_digest": "inny"}, {"class_icon_hint": 1}):
+            self.later = self.summary(**change)
+            with patch.object(server, "compare_summary", return_value={"matches_checked_fields": True}):
+                self.assertEqual((await self.flow_with(self.summary()))[0]["status"], "changed", change)
+
+    def test_other_connection_or_person_is_a_difference(self):
+        for kw in ({"connection_requested": "inne"}, {"names_on_page": False}):
+            out = server.compare_summary(self.plan(max_total_pln="30"), self.summary(**kw))
+            self.assertTrue({"connection", "passengers"} & set(out["differences"]), kw)
+
+    async def test_ticket_not_marked_in_koleo_is_refused(self):
+        self.pending = False
+        with patch.object(server, "compare_summary", return_value={"matches_checked_fields": True}):
+            out, done = await self.flow_with(self.summary())
+        self.assertEqual(out["status"], "other_ticket")
+        done.assert_not_awaited()
+
+    async def test_surcharge_and_mismatch_are_refused(self):
+        surcharge = self.summary(exchange={"return_pln": None, "pay_pln": "5.00", "new_price_pln": "37.83"})
+        with patch.object(server, "compare_summary", return_value={"matches_checked_fields": True}):
+            self.assertEqual((await self.flow_with(surcharge))[0]["status"], "surcharge_not_supported")
+        with patch.object(server, "compare_summary", return_value={"matches_checked_fields": False}):
+            out, done = await self.flow_with(self.summary())
+        self.assertEqual(out["status"], "not_ready")
+        done.assert_not_awaited()
+
+
 class Stdio(unittest.IsolatedAsyncioTestCase):
     async def test_roundtrip(self):
         params = StdioServerParameters(command=sys.executable, args=[str(Path(server.__file__))])
@@ -562,7 +639,7 @@ class Stdio(unittest.IsolatedAsyncioTestCase):
                 "rank_seats", "prepare_checkout", "get_preferences", "set_preferences", "seat_window", "wagon_note",
                 "koleo_search", "koleo_open_station", "koleo_read_view", "koleo_account", "koleo_start_checkout",
                 "koleo_open_summary", "koleo_check_summary", "koleo_choose_seat", "koleo_ticket_options",
-                "koleo_prepare_payment", "koleo_pay_from_balance", "koleo_passengers", "koleo_discounts", "koleo_add_passenger", "koleo_my_tickets", "koleo_ticket_details", "koleo_show_ticket", "koleo_edit_passenger",
+                "koleo_prepare_payment", "koleo_pay_from_balance", "koleo_passengers", "koleo_discounts", "koleo_add_passenger", "koleo_my_tickets", "koleo_ticket_details", "koleo_show_ticket", "koleo_edit_passenger", "koleo_prepare_exchange", "koleo_confirm_exchange",
                 "koleo_refund_preview", "koleo_refund_ticket", "koleo_exchange_preview", "koleo_change_ticket_names", "koleo_ticket_invoice"})
             o = await c.call_tool("koleo_station", {"station": "Łódź Fabryczna", "board": "odjazdy"})
             self.assertEqual(o.structuredContent["url"], "https://koleo.pl/dworzec-pkp/lodz-fabryczna/odjazdy")

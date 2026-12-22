@@ -542,6 +542,8 @@ class Purchase(BaseModel):
     coach: str | None = Field(default=None,pattern=r"^[0-9]{1,4}$")
     seat: str | None = Field(default=None,pattern=r"^[0-9]{1,4}$")
     seats: list[SeatRef] | None = Field(default=None,min_length=1,max_length=6)
+    exchange_ticket_id: str | None = Field(default=None,pattern=r"^[0-9]{1,12}$",
+        description="Wymiana: ticket_id wymienianego biletu. Puste dla zwykłego zakupu.")
     offer: str | None = Field(default=None,min_length=1,max_length=200,
         description="Dokładna nazwa oferty z options.offers[].name. Puste: oferta domyślna KOLEO.")
     @field_validator("seats", mode="before")
@@ -748,7 +750,7 @@ async def koleo_refund_ticket(token: str, confirm_refund_pln: str) -> dict[str, 
 @mcp.tool(annotations=BROWSER_READ)
 async def koleo_exchange_preview(ticket_id: str) -> dict[str, Any]:
     """Warunki wymiany biletu: termin, cena wymienianego biletu i zasady (ten sam przewoźnik i stacja odjazdu, inny termin,
-    pociąg, klasa lub pasażerowie). Niczego nie rozpoczyna. Samej wymiany serwer nie wykonuje (zastępuje bilet), robi się ją w KOLEO."""
+    pociąg, klasa lub pasażerowie). Niczego nie rozpoczyna. Wymianę zaczyna koleo_start_checkout z exchange_ticket_id, a kończy koleo_confirm_exchange."""
     return await flow.exchange_preview(SESSION,ticket_id)
 
 
@@ -840,9 +842,16 @@ def compare_summary(r: dict, data: dict, observed_class: int | None=None) -> dic
             missing.append(field)
         elif str(observed).casefold()!=str(r[field]).casefold():
             diffs.append(field)
-    if data.get("total_pln") is None:
+    exchange = data.get("exchange")
+    wanted_ticket = r.get("exchange_ticket_id")
+    if (exchange or wanted_ticket) and (not exchange or not wanted_ticket
+                                        or data.get("exchange_requested")!=wanted_ticket):
+        diffs.append("exchange")
+    # przy wymianie limit dotyczy ceny nowego biletu, a „Do zapłaty” bywa zerem
+    price = exchange.get("new_price_pln") if exchange else data.get("total_pln")
+    if data.get("total_pln") is None or price is None:
         missing.append("total_pln")
-    elif not Decimal("0")<money(data["total_pln"])<=money(r["max_total_pln"]):
+    elif not Decimal("0")<money(price)<=money(r["max_total_pln"]):
         diffs.append("total_pln")
     seats = data.get("seats",[])
     reserved = data.get("seat_selection") is not False  # np. Polregio: „Pociąg bez rezerwacji miejsc.”
@@ -885,6 +894,10 @@ def compare_summary(r: dict, data: dict, observed_class: int | None=None) -> dic
         missing.append("extras")
     if data.get("fare_requested") not in (None, "any") and r.get("fare") != data["fare_requested"]:
         diffs.append("fare")
+    if data.get("connection_requested") not in (None, r.get("connection_id")):
+        diffs.append("connection")
+    if data.get("names_on_page") is False:
+        diffs.append("passengers")
     if "names_requested" in data and (sorted(n.casefold() for n in data["names_requested"] or [])
                                       !=sorted(n.casefold() for n in r.get("passenger_names") or [])):
         diffs.append("passengers")
@@ -1059,6 +1072,8 @@ async def koleo_prepare_payment(request: Purchase, observed_class: Literal[1,2] 
     _,r = checkout_plan(request)
     async with SESSION.use() as page:
         summary = await flow.read_summary(page)
+        if summary.get("exchange") or summary.get("exchange_requested"):
+            return {"status":"exchange_summary","paid":False,"note":"To wymiana biletu: użyj koleo_prepare_exchange."}
         methods = await flow.payment_state(page)
         order_url = page.url  # token płatności dotyczy tylko tego zamówienia
     balance = await flow.read_balance(SESSION)
@@ -1094,13 +1109,14 @@ async def koleo_pay_from_balance(token: str, confirm_total_pln: str) -> dict[str
     if not profile().pay_from_balance:
         raise ValueError("Płatność z Konta KOLEO jest wyłączona w preferencjach.")
     pending = PENDING.pop(token,None)  # jednorazowy
-    if pending is None or pending["expires"]<time.monotonic():
+    if pending is None or pending.get("kind") or pending["expires"]<time.monotonic():
         raise ValueError("Token nieważny lub wygasł. Wywołaj koleo_prepare_payment ponownie.")
     if f"{money(confirm_total_pln):.2f}"!=pending["total"]:
         raise ValueError("Potwierdzona kwota różni się od podglądu. Przerwano bez płatności.")
     async with SESSION.use() as page:
         watched = ("origin","destination","date_iso","time_local","class_number",
-                   "total_pln","seats","extras","extras_source","class_conflict","fare","passengers","offer","offer_requested","offer_conflict","fare_requested","names_requested")
+                   "total_pln","seats","extras","extras_source","class_conflict","fare","passengers","offer","offer_requested","offer_conflict","fare_requested","names_requested",
+                   "exchange","exchange_requested")
         async def unchanged() -> bool:
             fresh = await flow.read_summary(page)
             return not (page.url!=pending["url"] or fresh.get("extras_conflict")
@@ -1109,6 +1125,68 @@ async def koleo_pay_from_balance(token: str, confirm_total_pln: str) -> dict[str
             return {"status":"changed","paid":False,"note":"Podsumowanie zmieniło się po przygotowaniu. Nie zapłacono."}
         result = await flow.pay_from_balance(page, verify=unchanged)
     return {**result,"total_pln":pending["total"],"method":"Konto KOLEO"}
+
+
+EXCHANGE_FIELDS = ("origin","destination","date_iso","time_local","class_number","total_pln","seats","fare","passengers",
+                   "extras","class_conflict","offer","offer_requested","offer_conflict","names_requested",
+                   "exchange","exchange_requested","fares","seat_selection","extras_source","extras_conflict",
+                   "content_digest","class_icon_hint","train","connection_requested","names_on_page")
+
+
+@mcp.tool(annotations=BROWSER_READ)
+async def koleo_prepare_exchange(request: Purchase, observed_class: Literal[1,2] | None=None) -> dict[str, Any]:
+    """Podgląd wymiany biletu (po koleo_start_checkout z exchange_ticket_id, koleo_choose_seat i koleo_open_summary).
+    Niczego nie wymienia. Porównuje Podsumowanie z request i zwraca nowy bilet, kwotę zwrotu oraz jednorazowy token
+    (10 minut) dla koleo_confirm_exchange. Wymiana z dopłatą nie jest obsługiwana."""
+    _,r = checkout_plan(request)
+    async with SESSION.use() as page:
+        summary = await flow.read_summary(page)
+        url = page.url
+        marked = await flow.pending_exchange(SESSION,r["exchange_ticket_id"]) if r.get("exchange_ticket_id") else False
+    check = compare_summary(r,summary,observed_class)
+    exchange = summary.get("exchange")
+    out = {"exchanged":False,"exchange":exchange,**check}
+    if not exchange:
+        return {**out,"status":"not_exchange_summary","note":"To nie jest Podsumowanie wymiany."}
+    if not marked:
+        return {**out,"status":"other_ticket","note":"KOLEO nie oznacza tego biletu jako wymienianego. Nie przygotowano wymiany."}
+    if exchange.get("pay_pln")!="0.00":
+        return {**out,"status":"surcharge_not_supported","note":"Wymiana wymaga dopłaty. Dokończ ją w KOLEO."}
+    if not check["matches_checked_fields"]:
+        return {**out,"status":"not_ready","note":"Podsumowanie nie zgadza się z request. Nie przygotowano wymiany."}
+    now = time.monotonic()
+    for k in [k for k,v in PENDING.items() if v["expires"]<now]:
+        PENDING.pop(k,None)
+    token = secrets.token_urlsafe(16)
+    back = exchange.get("return_pln") or "0.00"
+    PENDING[token] = {"kind":"exchange","ticket":r["exchange_ticket_id"],"return":back,"summary":summary,"url":url,"expires":now+PAY_TTL}
+    return {**out,"status":"ready","token":token,"expires_in_s":PAY_TTL,
+            "preview":{"old_ticket_id":r["exchange_ticket_id"],"train":summary.get("train"),
+                       "passengers":r.get("passenger_names"),"origin":summary.get("origin"),
+                       "destination":summary.get("destination"),"date":summary.get("date_iso"),
+                       "time":summary.get("time_local"),"seats":summary.get("seats"),
+                       "new_price_pln":exchange.get("new_price_pln"),"return_pln":back},
+            "next_step":"Pokaż podgląd i poproś o wyraźne „tak” (wymiana jest nieodwracalna). Potem koleo_confirm_exchange."}
+
+
+@mcp.tool(annotations=SPEND)
+async def koleo_confirm_exchange(token: str, confirm_return_pln: str) -> dict[str, Any]:
+    """Wymień bilet (NIEODWRACALNE). Wywołuj tylko po wyraźnej zgodzie użytkownika na podgląd z koleo_prepare_exchange
+    (albo gdy w poleceniu jest „definitywnie” z jawną kwotą lub limitem). confirm_return_pln to kwota zwrotu z podglądu
+    ("0" gdy bez zwrotu). Token jest jednorazowy. Po błędzie nie ponawiaj, sprawdź Moje bilety."""
+    pending = PENDING.pop(token,None)
+    if pending is None or pending.get("kind")!="exchange" or pending["expires"]<time.monotonic():
+        raise ValueError("Token nieważny lub wygasł. Wywołaj koleo_prepare_exchange ponownie.")
+    if money(confirm_return_pln)!=money(pending["return"]):
+        raise ValueError("Potwierdzona kwota różni się od podglądu. Przerwano bez wymiany.")
+    async with SESSION.use() as page:
+        async def unchanged() -> bool:
+            if not await flow.pending_exchange(SESSION,pending["ticket"]):
+                return False
+            fresh = await flow.read_summary(page)
+            return page.url==pending["url"] and all(fresh.get(k)==pending["summary"].get(k) for k in EXCHANGE_FIELDS)
+        result = await flow.confirm_exchange(page,unchanged)
+    return {**result,"return_pln":pending["return"]}
 
 
 @mcp.tool(annotations=LOCAL)
