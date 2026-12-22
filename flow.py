@@ -586,7 +586,7 @@ def parse_summary_lines(lines: list[str]) -> dict:
         c = COACH_RE.match(l)
         # opis „Miejsce dla …” oznacza wagon tylko wtedy, gdy pod nim stoi wiersz miejsc; inaczej opisuje miejsce
         following = SEATS_RE.match(lines[i + 1]) if c and i + 1 < len(lines) else None
-        if c and (c[2] in COACH_LAYOUT or (following and following[2].split(" i ")[0] in SIDE_NAME)):
+        if c and (c[2] in COACH_LAYOUT or (following and re.split(r"\s+i\s+|,\s*", following[2])[0] in SIDE_NAME)):
             coach, layout = c[1], COACH_LAYOUT.get(c[2])
             continue
         sm = SEATS_RE.match(l)

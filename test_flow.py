@@ -446,6 +446,19 @@ class OpenRetries(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.calls, 3)
 
 
+def temp_state(case):
+    """Skieruj zapis sesji do katalogu tymczasowego na czas testu."""
+    import tempfile
+    from pathlib import Path
+    folder = tempfile.TemporaryDirectory()
+    case.addCleanup(folder.cleanup)
+    for name, value in (("STATE_DIR", Path(folder.name)), ("STATE_FILE", Path(folder.name, "state.json"))):
+        patcher = patch("browser." + name, value)
+        patcher.start()
+        case.addCleanup(patcher.stop)
+    return Path(folder.name, "state.json")
+
+
 class LoginState(unittest.IsolatedAsyncioTestCase):
     """Stan sesji na prawdziwej przeglądarce (bez sieci). KOLEO przekierowuje wylogowanych na /login
     dopiero po starcie skryptów strony, więc adres zaraz po otwarciu jeszcze nic nie mówi."""
@@ -473,9 +486,7 @@ class LoginState(unittest.IsolatedAsyncioTestCase):
         self.session.context = await self.browser.new_context()
         self.session.page = await self.session.context.new_page()
         await self.session.context.route("https://koleo.pl/**", self.serve)
-        patcher = patch("browser.write_state", AsyncMock())  # test nie może nadpisać prawdziwej sesji
-        self.write_state = patcher.start()
-        self.addCleanup(patcher.stop)
+        self.state_file = temp_state(self)  # test nie może nadpisać prawdziwej sesji
 
     async def asyncTearDown(self):
         await self.browser.close()
@@ -596,14 +607,15 @@ class LoginState(unittest.IsolatedAsyncioTestCase):
                 pw.chromium.launch = quiet
                 return pw
 
-        with patch("browser.async_playwright", Headless), patch("browser.LOGIN_SECONDS", seconds):
+        with patch("browser.async_playwright", Headless), patch("browser.LOGIN_SECONDS", seconds), \
+                patch("browser.find_browser", lambda: None):
             await self.session._login()
 
     async def test_login_window_stays_open_until_really_logged_in(self):
         self.script = self.LANDED_ELSEWHERE
         await self.login(seconds=7)
         self.assertEqual(self.session.login_info["state"], "timeout")
-        self.write_state.assert_not_awaited()
+        self.assertFalse(self.state_file.exists())
 
 
 BIKE_SUMMARY = """1,11 zł
@@ -684,3 +696,256 @@ class SummaryWithExtras(unittest.TestCase):
         import server
         out = server.compare_summary(self.request(bikes=0), self.data(), observed_class=2)
         self.assertIn("extras", out["differences"])
+
+
+class SavedState(unittest.IsolatedAsyncioTestCase):
+    async def test_every_save_keeps_only_koleo(self):
+        import browser, json
+        state_file = temp_state(self)
+        context = MagicMock()
+        context.storage_state = AsyncMock(return_value={
+            "cookies": [{"name": "a", "domain": "koleo.pl"}, {"name": "b", "domain": ".koleo.pl"},
+                        {"name": "SID", "domain": ".google.com"}, {"name": "x", "domain": "zlekoleo.pl"}],
+            "origins": [{"origin": "https://koleo.pl"}, {"origin": "https://accounts.google.com"}]})
+        await browser.write_state(context)
+        saved = json.loads(state_file.read_text())
+        self.assertEqual([c["name"] for c in saved["cookies"]], ["a", "b"])
+        self.assertEqual([o["origin"] for o in saved["origins"]], ["https://koleo.pl"])
+        self.assertEqual(state_file.stat().st_mode & 0o777, 0o600)
+
+
+class LoginInOwnBrowser(unittest.IsolatedAsyncioTestCase):
+    """Logowanie w zwykłej przeglądarce (tu Chromium bez wyświetlania, strona lokalna, bez sieci)."""
+
+    def setUp(self):
+        self.state_file = temp_state(self)
+
+    async def test_no_debugging_port_and_session_survives_closing(self):
+        import asyncio, http.server, threading
+        from pathlib import Path
+        from playwright.async_api import async_playwright
+        from browser import LoginWindow, READER_HOSTS, Session
+        self.assertEqual(READER_HOSTS, "MAP * ~NOTFOUND, EXCLUDE koleo.pl, EXCLUDE *.koleo.pl")
+        visited = threading.Event()
+
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Set-Cookie", "_koleo_token=t; Path=/")  # ciasteczka sesyjne, jak w KOLEO
+                self.send_header("Set-Cookie", "_koleo_refresh_token=r; Path=/")
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"ok")
+                visited.set()
+
+            def log_message(self, *_):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        async with async_playwright() as pw:
+            executable = pw.chromium.executable_path
+        window = LoginWindow(executable, f"http://koleo.pl:{server.server_address[1]}/",  # lokalnie udaje koleo.pl
+                             extra_args=("--headless=new", "--host-resolver-rules=MAP koleo.pl 127.0.0.1"))
+        window.open()
+        self.addCleanup(window.discard)        # sprzątanie idzie od końca: najpierw quit, potem discard
+        self.addAsyncCleanup(window.quit)
+        self.assertFalse([a for a in window.process.args if "remote-debugging" in a or "automation" in a])
+        self.assertTrue(await asyncio.to_thread(visited.wait, 20))
+        await asyncio.sleep(1)
+        self.assertFalse(window.closed())
+        await window.quit()
+        self.assertTrue(window.closed())
+        self.assertTrue(window.has_cookies("koleo.pl", "_koleo_token", "_koleo_refresh_token"))
+        self.assertFalse(window.has_cookies("koleo.pl", "_koleo_token", "inne"))  # potrzebne są wszystkie
+        self.assertFalse(window.has_cookies("inna.pl", "_koleo_token"))
+
+        seen, session = [], Session()
+
+        outside = f"http://127.0.0.1:{server.server_address[1]}/"  # adres spoza KOLEO, który bez blokady działa
+
+        async def logged_in(page):
+            seen.extend(c["name"] for c in await page.context.cookies())
+            with self.assertRaisesRegex(Exception, "ERR_NAME_NOT_RESOLVED"):
+                await page.goto(outside)  # przy odczycie profilu wolno łączyć się tylko z KOLEO
+            return True
+
+        full_profile = AsyncMock(side_effect=AssertionError("serwer nie może pobierać całego profilu"))
+        with patch.object(session, "logged_in", logged_in), \
+                patch("browser.READER_HOSTS", "MAP koleo.pl 127.0.0.1, MAP * ~NOTFOUND"), \
+                patch("playwright.async_api.BrowserContext.storage_state", full_profile):
+            state = await session._read_profile(window)
+        self.assertIn("_koleo_token", seen)      # sesja przetrwała zamknięcie przeglądarki
+        self.assertEqual({c["name"] for c in state["cookies"]}, {"_koleo_token", "_koleo_refresh_token"})
+        self.assertEqual({c["domain"] for c in state["cookies"]}, {"koleo.pl"})
+        profile = Path(window.profile)
+        self.assertTrue(window.discard())
+        self.assertFalse(profile.exists())
+
+    BOTH = ("_koleo_token", "_koleo_refresh_token")
+
+    async def run_login(self, *, polls=((), (), BOTH), closed=False, state="sesja", removed=True):
+        from browser import Session
+        events, seen = [], list(polls)
+        state = {"cookies": [{"name": "_koleo_token", "domain": "koleo.pl"}], "origins": []} if state == "sesja" else state
+
+        class Window:
+            profile = "/tmp/profil-testowy"
+
+            def __init__(self, *_a, **_k):
+                pass
+
+            def open(self):
+                events.append("open")
+
+            def closed(self):
+                return closed
+
+            def has_cookies(self, host, *names):
+                assert host == "koleo.pl"
+                return set(names) <= set(seen.pop(0) if seen else ())
+
+            async def quit(self):
+                events.append("quit")
+
+            def discard(self):
+                events.append("discard")
+                return removed
+
+        session = Session()
+        self.sweep = MagicMock()
+
+        async def read(_window):
+            events.append("read")
+            return state
+
+        with patch("browser.find_browser", lambda: "przeglądarka"), patch("browser.LoginWindow", Window), \
+                patch("browser.LOGIN_POLL", 0.01), patch("browser.LOGIN_SECONDS", 0.2), \
+                patch("browser.remove_stale_profiles", self.sweep), \
+                patch.object(session, "_read_profile", read):
+            await session._login()
+        return session.login_info, events
+
+    async def test_closes_browser_before_reading_profile(self):
+        info, events = await self.run_login()
+        self.assertEqual(info["state"], "logged_in")
+        self.assertEqual(events[:3], ["open", "quit", "read"])
+        self.assertEqual(events[-1], "discard")
+        self.assertIn("_koleo_token", self.state_file.read_text())
+
+    async def test_closed_without_logging_in_saves_nothing(self):
+        info, events = await self.run_login(polls=(), closed=True, state=None)
+        self.assertEqual(info["state"], "closed")
+        self.assertIn("discard", events)
+        self.assertFalse(self.state_file.exists())
+
+    async def test_timeout_still_removes_profile(self):
+        info, events = await self.run_login(polls=(), state=None)
+        self.sweep.assert_called_once_with()  # przy okazji sprząta profile po przerwanych logowaniach
+        self.assertEqual(info["state"], "timeout")
+        self.assertEqual(events[-2:], ["quit", "discard"])
+
+    async def test_access_token_alone_does_not_close_the_window(self):
+        info, events = await self.run_login(polls=[("_koleo_token",)] * 100, state=None)
+        self.assertEqual(info["state"], "timeout")
+        self.assertEqual((events[:3], events[-1]), (["open", "quit", "read"], "discard"))
+
+    async def test_login_missed_by_the_cookie_check_is_saved_after_timeout(self):
+        info, events = await self.run_login(polls=[("_koleo_token",)] * 100)
+        self.assertEqual(info["state"], "logged_in")
+        self.assertEqual((events[:3], events[-1]), (["open", "quit", "read"], "discard"))
+        self.assertIn("_koleo_token", self.state_file.read_text())
+
+    async def test_login_seen_but_unreadable_is_not_reported_as_closed(self):
+        info, _ = await self.run_login(state=None)
+        self.assertEqual(info["state"], "error")
+        self.assertIn("Wykryto logowanie", info["note"])
+        self.assertFalse(self.state_file.exists())
+
+    async def test_profile_left_on_disk_is_reported(self):
+        info, _ = await self.run_login(removed=False)
+        self.assertIn("/tmp/profil-testowy", info["note"])
+
+    async def test_new_session_waits_for_running_operation(self):
+        import asyncio
+        from browser import Session
+        session = Session()
+        state = {"cookies": [{"name": "nowa", "domain": "koleo.pl"}], "origins": []}
+        async with session.lock:  # trwa inna operacja w tle
+            task = asyncio.create_task(session._finish_login(state))
+            await asyncio.sleep(0.05)
+            self.assertFalse(self.state_file.exists())
+        self.assertTrue(await task)
+        self.assertIn("nowa", self.state_file.read_text())
+
+
+class SharedSessionFile(unittest.IsolatedAsyncioTestCase):
+    """Plik sesji dzielą procesy: serwer MCP i logowanie z wiersza poleceń."""
+
+    def setUp(self):
+        self.state_file = temp_state(self)
+
+    @staticmethod
+    def state(value):
+        return {"cookies": [{"name": "_koleo_token", "value": value, "domain": "koleo.pl", "path": "/", "expires": -1,
+                             "httpOnly": False, "secure": False, "sameSite": "Lax"}], "origins": []}
+
+    async def test_newer_session_from_another_process_is_kept_and_loaded(self):
+        import browser
+        browser.save_state(self.state("stara"))
+        session = browser.Session()
+        self.addAsyncCleanup(session.reset)
+
+        async def loaded():
+            async with session.use() as page:
+                return [c["value"] for c in await page.context.cookies()]
+
+        self.assertEqual(await loaded(), ["stara"])
+        async with session.use():
+            browser.save_state(self.state("nowa"))  # drugi proces zalogował się w trakcie operacji
+        self.assertIn("nowa", self.state_file.read_text())
+        self.assertEqual(await loaded(), ["nowa"])
+        browser.save_state(self.state("najnowsza"))  # i między operacjami
+        self.assertEqual(await loaded(), ["najnowsza"])
+
+    def test_saving_never_leaves_a_half_written_file(self):
+        import browser
+        browser.save_state(self.state("a"))
+        with self.state_file.open() as reader:
+            browser.save_state(self.state("b"))
+            self.assertIn('"a"', reader.read())  # czytający w tym czasie dostaje całą starą wersję
+        self.assertEqual(self.state_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in self.state_file.parent.iterdir()], ["state.json"])
+
+
+class StaleProfiles(unittest.TestCase):
+    def test_removes_only_old_login_profiles(self):
+        import os, tempfile, time
+        from pathlib import Path
+        import browser
+        with tempfile.TemporaryDirectory() as folder:
+            old, fresh, other = (Path(folder, n) for n in ("koleo-login-stary", "koleo-login-nowy", "inny-katalog"))
+            for path in (old, fresh, other):
+                path.mkdir()
+            past = time.time() - 7200
+            for path in (old, other):
+                os.utime(path, (past, past))
+            browser.remove_stale_profiles(Path(folder))
+            self.assertEqual(sorted(p.name for p in Path(folder).iterdir()), ["inny-katalog", "koleo-login-nowy"])
+
+
+class ReviewFindings(unittest.TestCase):
+    def test_bike_coach_with_two_seats_listed_with_commas(self):
+        text = BIKE_SUMMARY.replace("62 (Okno)", "62, 64 (Okno, Korytarz)")
+        seats = flow.parse_summary_lines(pages.lines_of(text))["seats"]
+        self.assertEqual([(x["coach"], x["seat"]) for x in seats], [("13", "62"), ("13", "64")])
+
+    def test_unknown_coach_layout_without_bike_stays_unverified(self):
+        import server
+        text = BIKE_SUMMARY.replace("podróżnego z rowerem", "osoby z dzieckiem").replace("1 × Rower\n1 × Pies\n1 × Bagaż\n", "")
+        request = SummaryWithExtras.request(self, bikes=0, dogs=0, luggage=0)
+        out = server.compare_summary(request, flow.parse_summary_lines(pages.lines_of(text)), observed_class=2)
+        self.assertIn("coach_layout", out["unverified"])
+        self.assertFalse(out["matches_checked_fields"])

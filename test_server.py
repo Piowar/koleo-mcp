@@ -267,6 +267,43 @@ class Payment(unittest.IsolatedAsyncioTestCase):
             r = await server.koleo_prepare_payment({**REQUEST, "bikes": 1})
         self.assertEqual((r["status"], r["preview"]["extras"]), ("ready", summary["extras"]))
 
+    async def test_extras_changed_after_preview_are_not_paid(self):
+        dog = {**SUMMARY, "extras": {"bikes": 0, "dogs": 1, "luggage": 0}}
+        luggage = {**dog, "extras": {"bikes": 0, "dogs": 0, "luggage": 1}}  # ta sama kwota, inny dodatek
+        with patch.object(server.flow, "read_summary", AsyncMock(side_effect=[dog, luggage])):
+            r = await server.koleo_prepare_payment({**REQUEST, "dogs": 1})
+            out = await server.koleo_pay_from_balance(r["token"], r["preview"]["total_pln"])
+        self.assertEqual((out["status"], out["paid"]), ("changed", False))
+        self.pay.assert_not_awaited()
+
+    async def test_trip_changed_after_preview_is_not_paid(self):
+        other = {"origin": "Gniezno", "destination": "Legnica", "date_iso": "2027-03-03",
+                 "time_local": "19:12", "class_number": 1}
+        for field, value in other.items():  # ta sama kwota i miejsce, inny przejazd
+            with self.subTest(field=field):
+                with patch.object(server.flow, "read_summary",
+                                  AsyncMock(side_effect=[SUMMARY, {**SUMMARY, field: value}])):
+                    r = await self.prepare()
+                    out = await server.koleo_pay_from_balance(r["token"], r["preview"]["total_pln"])
+                self.assertEqual((out["status"], out["paid"]), ("changed", False))
+        self.pay.assert_not_awaited()
+
+    async def test_order_or_confirmation_changed_after_preview_is_not_paid(self):
+        base = {**SUMMARY, "extras": {"bikes": 0, "dogs": 1, "luggage": 0}, "extras_source": "summary"}
+        changes = {"class_conflict": {**base, "class_conflict": True},  # ikona klasy przestała się zgadzać
+                   "extras_source": {**base, "extras_source": "options_step"},  # dodatki zniknęły z Podsumowania
+                   "order": base}  # inne zamówienie, wszystko inne takie samo
+        for name, fresh in changes.items():
+            with self.subTest(name):
+                self.page.url = "https://koleo.pl/summary/1"
+                with patch.object(server.flow, "read_summary", AsyncMock(side_effect=[base, fresh])):
+                    r = await server.koleo_prepare_payment({**REQUEST, "dogs": 1})
+                    if name == "order":
+                        self.page.url = "https://koleo.pl/summary/2"
+                    out = await server.koleo_pay_from_balance(r["token"], r["preview"]["total_pln"])
+                self.assertEqual((out["status"], out["paid"]), ("changed", False))
+        self.pay.assert_not_awaited()
+
     async def test_wrong_amount_does_not_pay_and_burns_token(self):
         r = await self.prepare()
         with self.assertRaises(ValueError):

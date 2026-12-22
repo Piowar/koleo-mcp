@@ -473,8 +473,8 @@ def prepare_checkout(connection_id: str, passengers: int, max_total_pln: str, fa
 
 @mcp.tool(annotations=OPEN)
 async def koleo_login(action: Literal["start","status"]="status") -> dict[str, Any]:
-    """Sesja KOLEO. status: czy zapisana sesja działa. start: otwiera okno Chrome for Testing do ręcznego logowania
-    (hasło wpisujesz tylko tam, nigdy w czacie). Okno zamyka się samo po zalogowaniu, potem wszystko działa w tle."""
+    """Sesja KOLEO. status: czy zapisana sesja działa. start: otwiera osobne okno przeglądarki (Chrome, Brave lub Edge,
+    a bez nich Chrome for Testing) do ręcznego logowania, także kontem Google (hasło wpisujesz tylko tam, nigdy w czacie). Okno zamyka się samo po zalogowaniu, potem wszystko działa w tle."""
     if action=="start":
         return {**await SESSION.login_start(),"next_step":"Zaloguj się w otwartym oknie i poczekaj, aż samo się zamknie. Potem wywołaj koleo_login(status)."}
     info = SESSION.login_status()
@@ -749,7 +749,10 @@ def compare_summary(r: dict, data: dict, observed_class: int | None=None) -> dic
     if effective in ("open_plan","compartment") and any(x["coach_layout"] not in (effective,None) for x in seats):
         bucket.append("coach_layout")
     if effective in ("open_plan","compartment") and any(x["coach_layout"] is None for x in seats):
-        warn.append("coach_layout_unknown")  # np. wagon z miejscami dla rowerów
+        if r.get("bikes"):
+            warn.append("coach_layout_unknown")  # wagon dla roweru przydziela KOLEO, układu nie da się wybrać
+        else:
+            missing.append("coach_layout")
     if r["seat_side"]!="any" and any(x["seat_side"]!=r["seat_side"] for x in seats):
         bucket.append("seat_side")
     if r["seat_mode"]=="adjacent":
@@ -930,6 +933,7 @@ async def koleo_prepare_payment(request: Purchase, observed_class: Literal[1,2] 
     async with SESSION.use() as page:
         summary = await flow.read_summary(page)
         methods = await flow.payment_state(page)
+        order_url = page.url  # token płatności dotyczy tylko tego zamówienia
     balance = await flow.read_balance(SESSION)
     check = compare_summary(r,summary,observed_class)
     out = {"paid":False,"balance_pln":balance,"total_pln":summary.get("total_pln"),"payment":methods,
@@ -945,7 +949,7 @@ async def koleo_prepare_payment(request: Purchase, observed_class: Literal[1,2] 
     for k in [k for k,v in PENDING.items() if v["expires"]<now]:
         PENDING.pop(k,None)
     token = secrets.token_urlsafe(16)
-    PENDING[token] = {"total":f"{total:.2f}","summary":summary,"expires":now+PAY_TTL}
+    PENDING[token] = {"total":f"{total:.2f}","summary":summary,"url":order_url,"expires":now+PAY_TTL}
     return {**out,"status":"ready","token":token,"expires_in_s":PAY_TTL,
             "preview":{"origin":summary.get("origin"),"destination":summary.get("destination"),
                        "date":summary.get("date_iso"),"time":summary.get("time_local"),
@@ -968,7 +972,10 @@ async def koleo_pay_from_balance(token: str, confirm_total_pln: str) -> dict[str
         raise ValueError("Potwierdzona kwota różni się od podglądu. Przerwano bez płatności.")
     async with SESSION.use() as page:
         fresh = await flow.read_summary(page)
-        if fresh.get("total_pln")!=pending["summary"].get("total_pln") or fresh.get("seats")!=pending["summary"].get("seats"):
+        watched = ("origin","destination","date_iso","time_local","class_number",
+                   "total_pln","seats","extras","extras_source","class_conflict","fare","passengers")
+        if (page.url!=pending["url"] or fresh.get("extras_conflict")
+                or any(fresh.get(k)!=pending["summary"].get(k) for k in watched)):
             return {"status":"changed","paid":False,"note":"Podsumowanie zmieniło się po przygotowaniu. Nie zapłacono."}
         result = await flow.pay_from_balance(page)
     return {**result,"total_pln":pending["total"],"method":"Konto KOLEO"}

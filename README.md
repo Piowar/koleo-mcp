@@ -25,8 +25,11 @@ claude mcp add koleo -- /ścieżka/do/koleo-mcp/.venv/bin/python /ścieżka/do/k
 
 Inne klienty MCP: serwer stdio, polecenie `.venv/bin/python`, argument `server.py` (pełne ścieżki).
 
-Logowanie (jednorazowo): narzędzie `koleo_login(action="start")` albo `.venv/bin/python login_cli.py`. Logujesz się
-ręcznie w oknie przeglądarki. Hasło nie przechodzi przez kod serwera.
+Logowanie (jednorazowo): narzędzie `koleo_login(action="start")` albo `.venv/bin/python login_cli.py`. Otwiera się
+zwykłe okno Chrome, Brave lub Edge z pustym, tymczasowym profilem, bez portu sterowania i bez automatyzacji. Zaloguj
+się ręcznie, także kontem Google. Po zalogowaniu okno zamyka się samo (do około pół minuty, możesz też nacisnąć Cmd+Q).
+Dopiero wtedy serwer czyta z profilu wyłącznie sesję `koleo.pl` i kasuje profil. Bez takiej przeglądarki otwiera się
+Chrome for Testing (wtedy bez logowania Google). Hasło nie przechodzi przez kod serwera.
 
 ## Przebieg zakupu
 
@@ -71,11 +74,15 @@ Domyślne preferencje: taryfa `normal`, miejsce i rodzaj wagonu dowolne. Jeśli 
 .venv/bin/python -m unittest test_server test_selection test_pages test_flow
 ```
 
-Testy nie otwierają przeglądarki ani nie łączą się z KOLEO. Dane w testach są zmyślone.
+Testy używają przeglądarki bez okna i nie łączą się z KOLEO. Dane w testach są zmyślone.
 
 ## Ograniczenia
 
 * KOLEO nie udostępnia tu publicznego API: serwer czyta stronę. Po zmianie jej układu narzędzia zwrócą błąd zamiast zgadywać.
-* Podsumowanie i płatność z rowerem, psem lub bagażem **nie były sprawdzone na żywo**.
+* Podsumowanie z rowerem, psem i bagażem sprawdzono na żywo (pociąg IC). Płatności z dodatkami **nie sprawdzono**.
+* Na czas logowania profil tymczasowy (katalog dostępny tylko dla Ciebie) nie jest szyfrowany pękiem kluczy systemu.
+  Znika po logowaniu; po awarii najpóźniej przy kolejnym użyciu po godzinie.
+* Logowanie kontem Google w zwykłej przeglądarce sprawdzono na żywo w Google Chrome na macOS. W Brave przycisk
+  Google nie zadziałał, Edge nie był sprawdzany.
 * Zwrot, zmiana nazwisk, faktura i dodanie pasażera były sprawdzone tylko jako podgląd, bez zapisu.
 * Wymiana biletu nie jest zautomatyzowana (tylko podgląd).

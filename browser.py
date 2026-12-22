@@ -6,8 +6,14 @@ a do pliku trafia wyłącznie stan sesji (uprawnienia 0600, katalog 0700).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import os
 import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,7 +29,17 @@ STATE_FILE = STATE_DIR / "state.json"
 IDLE_SECONDS = 20 * 60
 LOGIN_SECONDS = 600
 ACCOUNT_SECONDS = 20
+STALE_PROFILE_SECONDS = 3600  # logowanie trwa najwyżej 10 minut
+# przy odczycie profilu przeglądarka otwiera też karty z okna logowania: mogą łączyć się wyłącznie z KOLEO
+READER_HOSTS = "MAP * ~NOTFOUND, EXCLUDE koleo.pl, EXCLUDE *.koleo.pl"
 LOGIN_PATHS = ("/login", "/users/sign_in")
+LOGIN_POLL = 2
+# Google odmawia logowania w przeglądarce sterowanej automatycznie, więc logujemy w zwykłej przeglądarce.
+BROWSERS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+)
 CONTEXT_ARGS = dict(locale="pl-PL", timezone_id="Europe/Warsaw")
 
 
@@ -36,12 +52,110 @@ def secure_dir(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
-async def write_state(context) -> None:
+def koleo_only(state: dict) -> dict:
+    """Zapisujemy tylko dane koleo.pl, nigdy ciasteczka Google ani innych stron."""
+    def ours(host: str) -> bool:
+        return host == "koleo.pl" or host.endswith(".koleo.pl")
+
+    return {"cookies": [c for c in state.get("cookies", []) if ours(c.get("domain", "").lstrip("."))],
+            "origins": [o for o in state.get("origins", []) if ours(urlsplit(o.get("origin", "")).hostname or "")]}
+
+
+def save_state(state: dict) -> None:
     secure_dir(STATE_DIR)
-    fd = os.open(STATE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.close(fd)
-    await context.storage_state(path=str(STATE_FILE))
-    os.chmod(STATE_FILE, 0o600)
+    fd, temporary = tempfile.mkstemp(prefix=".state-", dir=STATE_DIR)  # od razu 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+        os.replace(temporary, STATE_FILE)  # czytający zawsze widzi cały plik: stary albo nowy
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def state_stamp() -> tuple[int, int] | None:
+    """Odcisk pliku sesji. Zmienia się, gdy zapisze go inny proces (np. logowanie z wiersza poleceń)."""
+    try:
+        info = STATE_FILE.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_mtime_ns, info.st_ino
+
+
+def remove_stale_profiles(folder: Path | None = None) -> None:
+    """Profil po przerwanym logowaniu (awaria, zabity proces) zawiera sesje, więc nie może zostać na dysku."""
+    for profile in Path(folder or tempfile.gettempdir()).glob("koleo-login-*"):
+        with contextlib.suppress(OSError):
+            if time.time() - profile.stat().st_mtime > STALE_PROFILE_SECONDS:
+                shutil.rmtree(profile, ignore_errors=True)
+
+
+async def write_state(context) -> None:
+    save_state(koleo_only(await context.storage_state()))
+
+
+def find_browser() -> str | None:
+    """Zainstalowany Chrome, Brave lub Edge. None: zostaje okno Chrome for Testing (bez logowania Google)."""
+    return next((path for path in BROWSERS if Path(path).is_file()), None) or shutil.which("google-chrome")
+
+
+AUTH_COOKIES = ("_koleo_token", "_koleo_refresh_token")  # KOLEO ustawia je dopiero po zalogowaniu
+
+
+class LoginWindow:
+    """Zwykła przeglądarka z tymczasowym profilem: bez portu sterowania i bez automatyzacji, więc żaden program
+    nie ma przez nią dostępu do tego, co wpisujesz. Po zalogowaniu jest zamykana, a sesję czytamy z profilu."""
+
+    # mock-keychain i basic: profil da się potem odczytać bez pęku kluczy systemu;
+    # restore-last-session: ciasteczka sesyjne zostają po zamknięciu przeglądarki
+    FLAGS = ("--use-mock-keychain", "--password-store=basic", "--restore-last-session", "--no-first-run",
+             "--no-default-browser-check")
+
+    def __init__(self, executable: str, url: str, extra_args: tuple[str, ...] = ()) -> None:
+        self.executable, self.url, self.extra_args = executable, url, extra_args
+        self.profile: str | None = None
+        self.process: subprocess.Popen | None = None
+
+    def open(self) -> None:
+        self.profile = tempfile.mkdtemp(prefix="koleo-login-")
+        self.process = subprocess.Popen(
+            [self.executable, f"--user-data-dir={self.profile}", *self.FLAGS, *self.extra_args, self.url],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def closed(self) -> bool:
+        return self.process is None or self.process.poll() is not None
+
+    def has_cookies(self, host: str, *names: str) -> bool:
+        """Czy profil ma już wszystkie te ciasteczka. Pytamy tylko o nazwy, wartości nie czytamy.
+        immutable=1, bo przeglądarka trzyma bazę na wyłączność; odczyt w trakcie zapisu daje najwyżej
+        False i sprawdzamy ponownie."""
+        marks = ", ".join("?" * len(names))
+        query = f"select count(distinct name) from cookies where name in ({marks}) and host_key in (?, ?)"
+        for db in (Path(self.profile, "Default", "Cookies"), Path(self.profile, "Default", "Network", "Cookies")):
+            if not db.is_file():
+                continue
+            try:
+                with contextlib.closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as base:
+                    return base.execute(query, (*names, host, "." + host)).fetchone()[0] == len(names)
+            except sqlite3.Error:
+                return False  # przeglądarka właśnie zapisuje; sprawdzimy za chwilę
+        return False
+
+    async def quit(self) -> None:
+        if self.closed():
+            return
+        self.process.terminate()
+        try:
+            await asyncio.to_thread(self.process.wait, 10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            await asyncio.to_thread(self.process.wait, 5)
+
+    def discard(self) -> bool:
+        """Usuń tymczasowy profil. False: coś zostało na dysku."""
+        if self.profile:
+            shutil.rmtree(self.profile, ignore_errors=True)
+        return not (self.profile and Path(self.profile).exists())
 
 
 class Session:
@@ -57,11 +171,16 @@ class Session:
         self._reaper: asyncio.Task | None = None
         self.login_info: dict = {"state": "idle"}
         self._login_task: asyncio.Task | None = None
+        self._stamp: tuple[int, int] | None = None  # wersja pliku sesji wczytana do karty
 
     # --- cykl życia -------------------------------------------------------------------------
     async def _start(self) -> None:
         if self.context:
-            return
+            if state_stamp() == self._stamp:
+                return
+            await self._stop()  # inny proces zapisał nowszą sesję: wczytujemy ją
+        remove_stale_profiles()
+        self._stamp = state_stamp()
         self._pw = await async_playwright().start()
         self._browser = await self._pw.chromium.launch(headless=True)
         kwargs = dict(CONTEXT_ARGS, viewport={"width": 1280, "height": 1000})
@@ -107,9 +226,11 @@ class Session:
                 yield self.page
             finally:
                 self._last = time.monotonic()
-                if self.context and STATE_FILE.is_file():
+                # nie nadpisujemy sesji, którą w międzyczasie zapisał inny proces
+                if self.context and STATE_FILE.is_file() and state_stamp() == self._stamp:
                     try:
                         await write_state(self.context)
+                        self._stamp = state_stamp()
                     except Exception:
                         pass
 
@@ -176,6 +297,69 @@ class Session:
         return self.login_status()
 
     async def _login(self) -> None:
+        """Ręczne logowanie: w zwykłej przeglądarce, a gdy żadnej nie ma, w oknie Chrome for Testing."""
+        executable = find_browser()
+        if not executable:
+            await self._login_in_playwright()
+            return
+        remove_stale_profiles()
+        window = LoginWindow(executable, BASE + "/login")
+        result = {"state": "timeout", "note": "Nie zalogowano w ciągu 10 minut."}
+        try:
+            window.open()
+            deadline, seen = time.monotonic() + LOGIN_SECONDS, False
+            while time.monotonic() < deadline:
+                await asyncio.sleep(LOGIN_POLL)
+                # tokeny pojawiają się w profilu dopiero po zalogowaniu; można też samemu zamknąć przeglądarkę
+                seen = window.has_cookies("koleo.pl", *AUTH_COOKIES)
+                if seen or window.closed():
+                    break
+            closed = window.closed()
+            await window.quit()
+            # profil czytamy zawsze, także po upływie czasu: sprawdzenie ciasteczek mogło przeoczyć logowanie
+            if await self._finish_login(await self._read_profile(window)):
+                result = {"state": "logged_in"}
+            elif seen:
+                result = {"state": "error", "note": "Wykryto logowanie, ale nie udało się odczytać sesji z profilu."}
+            elif closed:
+                result = {"state": "closed", "note": "Przeglądarkę zamknięto przed zalogowaniem."}
+        except Exception as err:  # przeglądarka niedostępna albo profil nie do odczytania
+            result = {"state": "error", "note": type(err).__name__}
+        finally:
+            with contextlib.suppress(Exception):
+                await window.quit()
+            if not window.discard():
+                left = f"Nie udało się usunąć tymczasowego profilu: {window.profile}"
+                result["note"] = f"{result.get('note', '')} {left}".strip()
+            self.login_info = result  # dopiero po zapisaniu sesji i posprzątaniu
+
+    async def _read_profile(self, window: LoginWindow) -> dict | None:
+        """Otwórz profil z okna logowania bez wyświetlania i zwróć sesję KOLEO. None: nie zalogowano."""
+        async with async_playwright() as pw:
+            context = await pw.chromium.launch_persistent_context(
+                window.profile, executable_path=window.executable, headless=True,
+                args=["--restore-last-session", f"--host-resolver-rules={READER_HOSTS}"], **CONTEXT_ARGS)
+            try:
+                page = await context.new_page()
+                if not await self.logged_in(page):
+                    return None
+                # tylko koleo.pl: reszta profilu (np. sesja Google) w ogóle nie trafia do serwera
+                items = await page.evaluate("Object.entries(localStorage)") if on_koleo(page.url) else []
+                origins = [{"origin": BASE, "localStorage": [{"name": k, "value": v} for k, v in items]}] if items else []
+                return koleo_only({"cookies": await context.cookies(BASE + "/"), "origins": origins})
+            finally:
+                await context.close()
+
+    async def _finish_login(self, state: dict | None) -> bool:
+        """Zapisz nową sesję pod blokadą i zamknij starą kartę, żeby trwająca operacja jej nie nadpisała."""
+        if not state:
+            return False
+        async with self.lock:
+            save_state(state)
+            await self._stop()
+        return True
+
+    async def _login_in_playwright(self) -> None:
         pw = browser = None
         last_path = None
         try:
@@ -205,7 +389,7 @@ class Session:
             if not done:
                 self.login_info = {"state": "timeout", "note": "Nie zalogowano w ciągu 10 minut.", "last_path": last_path}
                 return
-            await write_state(context)
+            await self._finish_login(koleo_only(await context.storage_state()))
             self.login_info = {"state": "logged_in"}
         except Exception as err:  # okno zamknięte ręcznie albo przeglądarka niedostępna
             self.login_info = {"state": "error", "note": type(err).__name__, "last_path": last_path}
@@ -220,8 +404,6 @@ class Session:
                     await pw.stop()
             except Exception:
                 pass
-            if self.login_info.get("state") == "logged_in":
-                await self.reset()  # następne użycie wczyta świeżą sesję
 
 
 SESSION = Session()
