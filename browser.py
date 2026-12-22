@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,12 +15,15 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import async_playwright
 
+import pages
 from urls import BASE, allowed, on_koleo
 
 STATE_DIR = Path(os.environ.get("KOLEO_STATE_DIR", "~/.config/kolej-mcp/session")).expanduser()
 STATE_FILE = STATE_DIR / "state.json"
 IDLE_SECONDS = 20 * 60
 LOGIN_SECONDS = 600
+ACCOUNT_SECONDS = 20
+LOGIN_PATHS = ("/login", "/users/sign_in")
 CONTEXT_ARGS = dict(locale="pl-PL", timezone_id="Europe/Warsaw")
 
 
@@ -135,9 +139,29 @@ class Session:
             except Exception:
                 pass
 
+    async def on_account(self, page) -> bool:
+        """True tylko wtedy, gdy otwarta strona konta pokazała coś, co widzi wyłącznie zalogowany.
+
+        KOLEO wysyła wylogowanych na /login dopiero po starcie skryptów strony, więc ani adres zaraz po
+        otwarciu, ani sam tekst (ładowanie, błąd) niczego nie potwierdzają. Każda strona zalogowanej
+        sesji ma w nagłówku saldo Konta KOLEO."""
+        deadline = time.monotonic() + ACCOUNT_SECONDS
+        while time.monotonic() < deadline:
+            if urlsplit(page.url).path.startswith(LOGIN_PATHS):
+                return False
+            try:
+                header = pages.lines_of(await page.inner_text("body"))[:3]
+            except Exception:  # strona właśnie się przełącza
+                header = []
+            anonymous = any("Zaloguj" in line for line in header)
+            if on_koleo(page.url) and not anonymous and any(re.fullmatch(pages.PRICE, line) for line in header):
+                return True
+            await asyncio.sleep(0.25)
+        return False
+
     async def logged_in(self, page) -> bool:
         await self.open(page, BASE + "/my")
-        return on_koleo(page.url) and "/login" not in page.url
+        return await self.on_account(page)
 
     # --- logowanie --------------------------------------------------------------------------
     def login_status(self) -> dict:
@@ -171,9 +195,9 @@ class Session:
                     return
                 for p in open_pages:
                     last_path = urlsplit(p.url).path or last_path
-                    if on_koleo(p.url) and not any(x in p.url for x in ("/login", "/oauth", "/users/sign_in")):
-                        await p.goto(BASE + "/my", wait_until="domcontentloaded")
-                        if "/login" not in p.url and "/sign_in" not in p.url:
+                    path = urlsplit(p.url).path
+                    if on_koleo(p.url) and not any(x in path for x in (*LOGIN_PATHS, "/oauth")):
+                        if await self.logged_in(p):
                             done = True
                             break
                 if done:

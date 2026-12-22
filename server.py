@@ -194,10 +194,10 @@ async def koleo_account(section: Literal["panel","tickets","archive","passengers
         return {**out,"status":"login_required","next_step":"Wywołaj koleo_login."}
     async with SESSION.use() as page:
         await SESSION.open(page,out["url"])
-        await page.wait_for_timeout(1500)
-        text = await page.inner_text("body")
-        if "/login" in page.url:
+        if not await SESSION.on_account(page):
             return {**out,"status":"login_required","next_step":"Sesja wygasła. Wywołaj koleo_login."}
+        await page.wait_for_timeout(1500)  # listy doładowują się po nagłówku
+        text = await page.inner_text("body")
     if section=="finances":
         return {**out,"status":"read",**flow.parse_finances(text)}
     return {**out,"status":"read",**flow.parse_tickets(text)}

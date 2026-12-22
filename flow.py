@@ -699,6 +699,8 @@ async def list_passengers(session) -> dict:
     """Pasażerowie zapisani w koncie (imię, inicjał nazwiska, taryfa). Bez dat urodzenia i innych danych."""
     async with session.use() as page:
         await session.open(page, BASE + "/my/passengers")
+        if not await session.on_account(page):
+            return {"status": "login_required"}
         await page.wait_for_selector("text=Pasażerowie", timeout=15_000)
         await page.wait_for_timeout(1500)
         if "/login" in page.url:
@@ -741,6 +743,8 @@ async def list_discounts(session) -> dict:
     """Ulgi i karty zniżkowe z formularza nowego pasażera (na żywo z KOLEO). Niczego nie zapisuje."""
     async with session.use() as page:
         await session.open(page, BASE + "/my/passengers/new")
+        if not await session.on_account(page):
+            return {"status": "login_required"}
         await page.wait_for_selector("text=Nowy pasażer", timeout=15_000)
         await page.wait_for_timeout(1500)
         if "/login" in page.url:
@@ -790,6 +794,8 @@ async def add_passenger(session, first_name: str, last_name: str, birth_date: st
         raise ValueError("Data urodzenia spoza dozwolonego zakresu.")
     async with session.use() as page:
         await session.open(page, BASE + "/my/passengers/new")
+        if not await session.on_account(page):
+            return {"status": "login_required"}
         await page.wait_for_selector("text=Nowy pasażer", timeout=15_000)
         await page.wait_for_timeout(1500)
         if "/login" in page.url:

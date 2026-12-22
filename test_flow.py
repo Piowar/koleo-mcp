@@ -443,3 +443,163 @@ class OpenRetries(unittest.IsolatedAsyncioTestCase):
             await Session().open(page, "https://koleo.pl/my")
         self.assertIn("502", str(ctx.exception))
         self.assertEqual(page.calls, 3)
+
+
+class LoginState(unittest.IsolatedAsyncioTestCase):
+    """Stan sesji na prawdziwej przeglądarce (bez sieci). KOLEO przekierowuje wylogowanych na /login
+    dopiero po starcie skryptów strony, więc adres zaraz po otwarciu jeszcze nic nie mówi."""
+
+    LOGGED_OUT = ("if (location.pathname !== '/login') setTimeout(() => { history.replaceState(null, '', "
+                  "'/login?future=/my'); document.body.textContent = 'Zaloguj się' }, 800);"
+                  " else document.body.textContent = 'Zaloguj się'")
+    # zalogowana strona konta zawsze ma w nagłówku saldo Konta KOLEO
+    LOGGED_IN = ("setTimeout(() => { document.body.innerHTML = '<div>120,00 zł</div><div>Pasażerowie</div>"
+                 "<div>Jan Nowak</div><div>Bilet normalny</div><div>EDYTUJ</div>' }, 500)")
+    LATE_REDIRECT = ("setTimeout(() => { document.body.textContent = 'Panel użytkownika' }, 200);"
+                     " setTimeout(() => history.replaceState(null, '', '/login'), 1200)")
+    # okno logowania: użytkownik trafia na stronę główną, zanim się zalogował
+    LANDED_ELSEWHERE = ("if (location.pathname === '/login' && !window.name) { window.name = 'x';"
+                        " history.replaceState(null, '', '/') } else if (location.pathname === '/my')"
+                        " setTimeout(() => history.replaceState(null, '', '/login'), 800)")
+
+    async def asyncSetUp(self):
+        from playwright.async_api import async_playwright
+        from browser import Session
+        self.script = self.LOGGED_OUT
+        self.pw = await async_playwright().start()
+        self.browser = await self.pw.chromium.launch()
+        self.session = Session()
+        self.session.context = await self.browser.new_context()
+        self.session.page = await self.session.context.new_page()
+        await self.session.context.route("https://koleo.pl/**", self.serve)
+        patcher = patch("browser.write_state", AsyncMock())  # test nie może nadpisać prawdziwej sesji
+        self.write_state = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def asyncTearDown(self):
+        await self.browser.close()
+        await self.pw.stop()
+
+    async def serve(self, route):
+        await route.fulfill(content_type="text/html; charset=utf-8",
+                            body=f"<meta charset='utf-8'><body><script>{self.script}</script></body>")
+
+    async def check(self, script):
+        self.script = script
+        return await self.session.logged_in(self.session.page)
+
+    async def test_redirect_after_load_means_logged_out(self):
+        self.assertFalse(await self.check(self.LOGGED_OUT))
+
+    async def test_rendered_account_page_means_logged_in(self):
+        self.assertTrue(await self.check(self.LOGGED_IN))
+
+    async def test_late_redirect_after_render_means_logged_out(self):
+        self.assertFalse(await self.check(self.LATE_REDIRECT))
+
+    async def test_loading_screen_is_not_logged_in(self):
+        self.assertFalse(await self.check(
+            "setTimeout(() => { document.body.textContent = 'Ładowanie…' }, 100);"
+            " setTimeout(() => history.replaceState(null, '', '/login'), 3500)"))
+
+    async def test_error_page_is_not_logged_in(self):
+        with patch("browser.ACCOUNT_SECONDS", 3):
+            self.assertFalse(await self.check("setTimeout(() => { document.body.textContent = 'Błąd 403' }, 100)"))
+
+    async def test_login_path_in_query_does_not_mean_logged_out(self):
+        self.assertTrue(await self.check(
+            "history.replaceState(null, '', '/my?from=/users/sign_in');" + self.LOGGED_IN))
+
+    async def test_passengers_are_read_when_logged_in(self):
+        self.script = self.LOGGED_IN
+        out = await flow.list_passengers(self.session)
+        self.assertEqual(out["passengers"], [{"name": "Jan N.", "fare": "Bilet normalny"}])
+
+    async def test_sign_in_redirect_reports_login_required(self):
+        self.script = self.LOGGED_OUT.replace("'/login?future=/my'", "'/users/sign_in'").replace(
+            "!== '/login'", "!== '/users/sign_in'")
+        self.assertEqual(await flow.list_passengers(self.session), {"status": "login_required"})
+
+    async def test_menu_text_before_redirect_is_not_a_passenger_list(self):
+        self.script = ("if (location.pathname !== '/login') { setTimeout(() => { document.body.textContent ="
+                       " 'Pasażerowie' }, 100); setTimeout(() => history.replaceState(null, '', '/login'), 2500) }")
+        self.assertEqual(await flow.list_passengers(self.session), {"status": "login_required"})
+
+    async def test_passengers_report_login_required(self):
+        self.assertEqual(await flow.list_passengers(self.session), {"status": "login_required"})
+
+    async def test_discounts_report_login_required(self):
+        self.assertEqual(await flow.list_discounts(self.session), {"status": "login_required"})
+
+    async def test_add_passenger_reports_login_required(self):
+        self.assertEqual(await flow.add_passenger(self.session, "Jan", "Nowak", "1990-01-01", "51%"),
+                         {"status": "login_required"})
+
+    async def test_account_view_waits_for_slow_redirect(self):
+        from pathlib import Path
+        import server
+        self.script = self.LOGGED_OUT.replace("800", "2500")
+        with patch("server.SESSION", self.session), patch("server.STATE_FILE", Path(__file__)):
+            out = await server.koleo_account("finances")
+        self.assertEqual(out["status"], "login_required")
+
+    async def test_header_of_anonymous_view_is_not_a_balance(self):
+        with patch("browser.ACCOUNT_SECONDS", 3):
+            self.assertFalse(await self.check("setTimeout(() => { document.body.innerHTML = "
+                                              "'<div>Zaloguj się</div><div>Razem</div><div>48,50 zł</div>' }, 100)"))
+
+    async def test_redirect_after_passenger_heading_reports_login_required(self):
+        self.script = ("if (location.pathname !== '/login') { setTimeout(() => { document.body.innerHTML ="
+                       " '<div>120,00 zł</div><div>Pasażerowie</div>' }, 100);"
+                       " setTimeout(() => history.replaceState(null, '', '/login'), 900) }")
+        self.assertEqual(await flow.list_passengers(self.session), {"status": "login_required"})
+
+    async def test_account_view_waits_for_tickets_loaded_after_header(self):
+        from pathlib import Path
+        import server
+        self.script = ("setTimeout(() => { document.body.innerHTML = '<div>120,00 zł</div>' }, 200);"
+                       " setTimeout(() => document.body.insertAdjacentHTML('beforeend',"
+                       " '<div>Bilet nieopłacony</div><div>Dokonaj płatności</div>'), 900)")
+        with patch("server.SESSION", self.session), patch("server.STATE_FILE", Path(__file__)):
+            out = await server.koleo_account("tickets")
+        self.assertEqual(out["unpaid_entries"], 1)
+
+    async def test_login_window_closes_when_login_path_is_only_in_query(self):
+        self.script = ("if (location.pathname === '/login') history.replaceState(null, '', '/my?from=/users/sign_in');"
+                       + self.LOGGED_IN)
+        await self.login(seconds=8)
+        self.assertEqual(self.session.login_info["state"], "logged_in")
+
+    async def login(self, seconds):
+        """Okno logowania bez wyświetlania i bez sieci."""
+        from playwright.async_api import async_playwright as real
+        serve = self.serve
+
+        class Headless:
+            async def start(self):
+                pw = await real().start()
+                launch = pw.chromium.launch
+
+                async def quiet(**_):
+                    b = await launch()
+                    new_context = b.new_context
+
+                    async def routed(**kw):
+                        context = await new_context(**kw)
+                        await context.route("https://koleo.pl/**", serve)
+                        return context
+
+                    b.new_context = routed
+                    return b
+
+                pw.chromium.launch = quiet
+                return pw
+
+        with patch("browser.async_playwright", Headless), patch("browser.LOGIN_SECONDS", seconds):
+            await self.session._login()
+
+    async def test_login_window_stays_open_until_really_logged_in(self):
+        self.script = self.LANDED_ELSEWHERE
+        await self.login(seconds=7)
+        self.assertEqual(self.session.login_info["state"], "timeout")
+        self.write_state.assert_not_awaited()
