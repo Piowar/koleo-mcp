@@ -746,8 +746,10 @@ def compare_summary(r: dict, data: dict, observed_class: int | None=None) -> dic
     # Przy preferencjach to wymóg. Przy wybranych numerach (mapa, wskazane) rodzaj wagonu i strona to tylko ostrzeżenie.
     warn: list[str] = []
     bucket = diffs if r["seat_mode"]=="preference" else warn
-    if effective in ("open_plan","compartment") and any(x["coach_layout"]!=effective for x in seats):
+    if effective in ("open_plan","compartment") and any(x["coach_layout"] not in (effective,None) for x in seats):
         bucket.append("coach_layout")
+    if effective in ("open_plan","compartment") and any(x["coach_layout"] is None for x in seats):
+        warn.append("coach_layout_unknown")  # np. wagon z miejscami dla rowerów
     if r["seat_side"]!="any" and any(x["seat_side"]!=r["seat_side"] for x in seats):
         bucket.append("seat_side")
     if r["seat_mode"]=="adjacent":

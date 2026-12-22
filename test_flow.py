@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import flow
+import pages
 
 SUMMARY_TEXT = """120,00 zł
 Opcje podróży
@@ -603,3 +604,83 @@ class LoginState(unittest.IsolatedAsyncioTestCase):
         await self.login(seconds=7)
         self.assertEqual(self.session.login_info["state"], "timeout")
         self.write_state.assert_not_awaited()
+
+
+BIKE_SUMMARY = """1,11 zł
+Opcje podróży
+Twój bilet
+Poznań Główny - Wrocław Główny
+Odjazd:
+piątek, 14 maja 2027, 12:10
+ZASTOSOWANE OFERTY
+PRZEJAZD TAM
+PRZEWÓZ PSA TAM
+PRZEWÓZ RZECZY
+PRZEWÓZ ROWERU TAM
+Poznań Główny - Wrocław Główny (170 km)
+48,50 zł
+H-Promo V: 1 × Student 51%
+Poznań Główny - Wrocław Główny (170 km)
+11,90 zł
+PLAN PODRÓŻY
+IC
+12345 PRZYKŁAD (P1)
+12:10
+Poznań Główny
+14:55
+Wrocław Główny
+Klasa
+13 (Miejsce dla podróżnego z rowerem)
+62 (Okno)
+1 × Rower
+1 × Pies
+1 × Bagaż
+PASAŻER
+Pokaż zniżki
+Anna Kowalska
+Wybierz metodę płatności
+Konto KOLEO
+Do zapłaty
+84,20 zł
+Zapłać za bilet"""
+
+
+class SummaryWithExtras(unittest.TestCase):
+    """Układ Podsumowania z rowerem, psem i bagażem (zaobserwowany w KOLEO, dane zmyślone)."""
+
+    def data(self):
+        return flow.parse_summary_lines(pages.lines_of(BIKE_SUMMARY))
+
+    def request(self, **changes):
+        import server
+        base = dict(connection_id="00000000-0000-5000-8000-000000000001", origin="Poznań Główny",
+                    destination="Wrocław Główny", date_iso="2027-05-14", time_local="12:10", max_total_pln="84.20",
+                    fare="student", bikes=1, dogs=1, luggage=1, seat_mode="preference", coach_layout="open_plan",
+                    seat_side="window")
+        return server.checkout_plan(server.Purchase(**{**base, **changes}))[1]
+
+    def test_extras_are_not_counted_as_passengers(self):
+        data = self.data()
+        self.assertEqual((data["passengers"], data["passenger_count"], data["fare"]), (1, 1, "student"))
+        self.assertEqual([f["label"] for f in data["fares"]], ["Student 51%"])
+
+    def test_extras_are_read_from_summary(self):
+        data = self.data()
+        self.assertEqual(data["extras"], {"bikes": 1, "dogs": 1, "luggage": 1})
+        self.assertEqual(data["extras_source"], "summary")
+        self.assertEqual(data["total_pln"], "84.20")
+
+    def test_bike_coach_keeps_coach_and_seat(self):
+        self.assertEqual(self.data()["seats"],
+                         [{"coach": "13", "seat": "62", "coach_layout": None, "seat_side": "window"}])
+
+    def test_matching_order_passes_and_unknown_coach_layout_is_a_warning(self):
+        import server
+        out = server.compare_summary(self.request(), self.data(), observed_class=2)
+        self.assertEqual((out["differences"], out["unverified"]), ([], []))
+        self.assertIn("coach_layout_unknown", out["warnings"])
+
+    def test_extras_that_were_not_ordered_are_a_difference(self):
+        import server
+        out = server.compare_summary(self.request(bikes=0), self.data(), observed_class=2)
+        self.assertIn("extras", out["differences"])

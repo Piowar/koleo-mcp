@@ -544,7 +544,9 @@ async def open_summary(page, r: dict) -> dict:
 _CLASS_BY_SUMMARY: dict[str, int] = {}
 # Jak klasa: dodatki potwierdza krok Opcje podróży, o ile kwota w Podsumowaniu jest taka sama.
 _EXTRAS_BY_SUMMARY: dict[str, dict] = {}
-COACH_RE = re.compile(r"^(\d{1,4}) \(Wagon (bezprzedziałowy|przedziałowy)\)$")
+# Wagon: numer i opis w nawiasie. Przy rowerze KOLEO opisuje go „Miejsce dla podróżnego z rowerem” (układ nieznany).
+COACH_RE = re.compile(r"^(\d{1,4}) \((Wagon (?:bezprzedziałowy|przedziałowy)|Miejsce dla [^)]+)\)$")
+COACH_LAYOUT = {"Wagon bezprzedziałowy": "open_plan", "Wagon przedziałowy": "compartment"}
 SEATS_RE = re.compile(r"^(\d{1,4}(?:\s*(?:[–-]|,|i)\s*\d{1,4})*) \(([^)]+)\)$")
 SIDE_NAME = {"Okno": "window", "Korytarz": "aisle", "Środek": "middle"}
 # Klasa w Podsumowaniu jest tylko ikoną koleoicon-attribute_N. Z dwóch obserwacji: 1. klasa = 2, 2. klasa = 3.
@@ -567,19 +569,25 @@ def parse_summary_lines(lines: list[str]) -> dict:
     """Czysty parser tekstu Podsumowania (bez przeglądarki)."""
     out: dict = {"status": "read", "total_pln": None, "seats": [], "fares": []}
     coach = layout = None
+    extra_keys = {label: key for key, label in EXTRAS.items()}
+    bought: dict[str, int] = {}
     for i, l in enumerate(lines):
         if re.fullmatch(r".+ - .+", l) and i + 2 < len(lines) and lines[i + 1] == "Odjazd:" and "origin" not in out:
             parts = l.split(" - ")
             out["origin"], out["destination"] = parts[0], parts[-1]
             out["date_iso"], out["time_local"] = parse_departure(lines[i + 2])
         m = re.fullmatch(r"(?:.*: )?(\d+) × (.+)", l)
-        if m:
+        if m and m[2] in extra_keys:  # „1 × Rower” to dodatek, nie kolejny pasażer
+            bought[extra_keys[m[2]]] = bought.get(extra_keys[m[2]], 0) + int(m[1])
+        elif m:
             out["fares"].append({"count": int(m[1]), "label": m[2], "fare": fare_of(m[2])})
         if l == "Do zapłaty" and i + 1 < len(lines):
             out["total_pln"] = pages.pln(re.fullmatch(pages.PRICE, lines[i + 1]))
         c = COACH_RE.match(l)
-        if c:
-            coach, layout = c[1], "open_plan" if c[2] == "bezprzedziałowy" else "compartment"
+        # opis „Miejsce dla …” oznacza wagon tylko wtedy, gdy pod nim stoi wiersz miejsc; inaczej opisuje miejsce
+        following = SEATS_RE.match(lines[i + 1]) if c and i + 1 < len(lines) else None
+        if c and (c[2] in COACH_LAYOUT or (following and following[2].split(" i ")[0] in SIDE_NAME)):
+            coach, layout = c[1], COACH_LAYOUT.get(c[2])
             continue
         sm = SEATS_RE.match(l)
         if sm and coach:
@@ -591,6 +599,8 @@ def parse_summary_lines(lines: list[str]) -> dict:
                 sides = [None] * len(numbers)
             for n, side in zip(numbers, sides):
                 out["seats"].append({"coach": coach, "seat": n, "coach_layout": layout, "seat_side": side})
+    if bought:
+        out["extras"], out["extras_source"] = {key: bought.get(key, 0) for key in EXTRAS}, "summary"
     out["seat_selection"] = "Pociąg bez rezerwacji miejsc." not in lines
     # Pasażerowie: wiersze między nagłówkiem PASAŻER(OWIE) a metodami płatności (zwracamy tylko liczbę, bez imion).
     people = 0
@@ -622,8 +632,9 @@ async def read_summary(page) -> dict:
         out["class_conflict"] = True
     extras = _EXTRAS_BY_SUMMARY.get(page.url)
     if extras:
-        if out["total_pln"] == extras["total_pln"]:
-            out["extras"], out["extras_source"] = extras["counts"], "options_step"
+        if out["total_pln"] == extras["total_pln"] and out.get("extras", extras["counts"]) == extras["counts"]:
+            if "extras" not in out:
+                out["extras"], out["extras_source"] = extras["counts"], "options_step"
         else:
             out["extras_conflict"] = True
     return out
