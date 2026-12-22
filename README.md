@@ -44,7 +44,25 @@ Chrome for Testing (wtedy bez logowania Google). Hasło nie przechodzi przez kod
 | 7 | `koleo_pay_from_balance` | **płatność** |
 
 Pozostałe narzędzia obejmują pasażerów i ulgi, listę i szczegóły biletów, zwrot, zmianę nazwisk, fakturę, podgląd
-wymiany oraz tablice stacji.
+wymiany oraz tablice stacji. Bilety z przesiadką mają w `legs` każdy pociąg z jego wagonem i miejscami.
+
+## Wybór oferty
+
+`options.offers` po `koleo_start_checkout` to lista ofert (także spod „Pokaż więcej”) z nazwą, ważnością, ceną i taryfą.
+Inną niż domyślna wybiera pole `offer` (dokładna nazwa). `koleo_open_summary` przechodzi tylko z tym samym request,
+z którym udany start ustawił ofertę (wyjątek: limit kwoty, patrz niżej). Oferty z powrotem (TAM/POWRÓT) nie są obsługiwane. Oferta z rozpoznaną inną taryfą niż `fare`
+zatrzymuje zakup przed utworzeniem zamówienia.
+
+## Pokazywanie biletu
+
+`koleo_show_ticket` zwraca cały bilet (`ticket`), sam kod (`code`) albo oficjalny PDF (`pdf`). Bilet zawiera dane osoby
+i kod awaryjny, a obraz trafia do rozmowy z modelem, więc kto ma dostęp do rozmowy, ma bilet. Pliki leżą w
+`~/.config/kolej-mcp/tickets/` z prawami 0600 i są kasowane po tygodniu przy następnym użyciu.
+
+## Pasażerowie
+
+`koleo_add_passenger` (karty zniżkowe jako nazwa albo lista) i `koleo_edit_passenger`: oba bez potwierdzenia pokazują
+tylko podgląd. Edycja nie obejmuje właściciela konta, a usuwania pasażerów nie ma.
 
 ## Rower, pies i bagaż
 
@@ -65,7 +83,7 @@ ponadwymiarowy**. Dopłata musi się mieścić w `max_total_pln`. Licznik w KOLE
 Sesja: `~/.config/kolej-mcp/session/state.json` (katalog 0700, plik 0600). Preferencje:
 `~/.config/kolej-mcp/preferences.json`. To Twoje prywatne dane, nie dodawaj ich do repozytorium.
 
-Domyślne preferencje: taryfa `normal`, miejsce i rodzaj wagonu dowolne. Jeśli masz ulgę, ustaw ją przez
+Taryfy w `fare`: `normal`, `student`, `pupil` (uczeń) albo `any` (bez kontroli). Domyślne preferencje: taryfa `normal`, miejsce i rodzaj wagonu dowolne. Jeśli masz ulgę, ustaw ją przez
 `set_preferences(fare="student")`.
 
 ## Testy
@@ -84,5 +102,17 @@ Testy używają przeglądarki bez okna i nie łączą się z KOLEO. Dane w testa
   Znika po logowaniu; po awarii najpóźniej przy kolejnym użyciu po godzinie.
 * Logowanie kontem Google w zwykłej przeglądarce sprawdzono na żywo w Google Chrome na macOS. W Brave przycisk
   Google nie zadziałał, Edge nie był sprawdzany.
-* Zwrot, zmiana nazwisk, faktura i dodanie pasażera były sprawdzone tylko jako podgląd, bez zapisu.
+* Zwrot, zmiana nazwisk, faktura oraz dodanie i edycja pasażera były sprawdzone tylko jako podgląd, bez zapisu.
+* Wybór oferty sprawdzono na żywo do Opcji podróży. Płatności z wybraną ofertą, zakupu z taryfą `pupil` ani zakupu
+  z przesiadką nie sprawdzono.
 * Wymiana biletu nie jest zautomatyzowana (tylko podgląd).
+
+## Znane problemy (jeszcze niepoprawione)
+
+* `koleo_edit_passenger`: imię dopasowuje się po początku, więc „Jan” może wskazać „Janina”. Sprawdź nazwisko w
+  podglądzie przed potwierdzeniem. Imię z samych spacji może ujawnić w podglądzie pełne nazwisko.
+* `koleo_show_ticket(view="ticket")`: przy nietypowym układzie strony zrzut może objąć więcej niż bilet, np. nagłówek z saldem.
+* Przesiadki: pociąg o oznaczeniu innym niż „litery + numer” (np. S1 12345) może zostać pominięty w `legs`.
+* `koleo_open_summary`: tuż przed przejściem dalej ponownie sprawdzane są tylko oferta i kwota, a limit `max_total_pln`
+  można zmienić po starcie.
+

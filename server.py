@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 from uuid import UUID
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -32,8 +32,9 @@ mcp = FastMCP("KOLEO", instructions=(
     "nieopłacony wpis w Moich biletach, więc używaj go dopiero przy zakupie. Płatność wyłącznie z Konta KOLEO: "
     "koleo_prepare_payment pokazuje kurs, miejsce, kwotę i saldo. Przed koleo_pay_from_balance poproś użytkownika w czacie "
     "o wyraźne potwierdzenie tej konkretnej kwoty. Nie płać bez niego i nie ponawiaj po błędzie, sprawdź Moje bilety. "
+    "Bilet z kodem pokazuj tylko na prośbę użytkownika: koleo_show_ticket, a plik z odpowiedzi pokaż mu w czacie. "
     "Nie wysyłaj danych konta, nazwisk, cookies ani nagłówków. ZASADA POTWIERDZEŃ użytkownika: domyślnie każdą operację zmieniającą "
-    "stan (zakup, płatność, nieopłacony wpis, zwrot, wymiana, zmiana nazwisk, faktura, dodanie pasażera) wykonuj dopiero po jego "
+    "stan (zakup, płatność, nieopłacony wpis, zwrot, wymiana, zmiana nazwisk, faktura, dodanie i edycja pasażera) wykonuj dopiero po jego "
     "wyraźnym „tak” na podgląd z kwotą i skutkami. Jeśli w jego zdaniu jest słowo „definitywnie”, wykonaj opisane operacje bez "
     "pytania, ale sam zweryfikuj każdą z nich przed (zgodność z poleceniem, limit, saldo) i po (bilet, saldo, status) oraz przerwij "
     "przy najmniejszym odstępstwie. Przy operacjach z pieniędzmi „definitywnie” działa tylko z jawną kwotą lub limitem w tym samym zdaniu."
@@ -352,7 +353,7 @@ def rank_seats(seats: list[Seat], preferences: list[str], required: list[str] | 
                        for _,group in ranked[:5]],
             "reserved":False,"note":"To ranking z dostarczonej mapy, nie bieżąca blokada miejsca. Sprawdź dostępność w KOLEO."}
 
-Fare = Literal["student", "normal", "any"]
+Fare = Literal["student", "pupil", "normal", "any"]
 Side = Literal["window", "aisle", "any"]
 Coach = Literal["open_plan", "compartment", "quiet", "table", "family", "disabled", "wheelchair", "any"]
 LAYOUT_PL = {"any":"Obojętne","compartment":"Wagon przedziałowy","open_plan":"Wagon bezprzedziałowy",
@@ -512,6 +513,8 @@ class Purchase(BaseModel):
     coach: str | None = Field(default=None,pattern=r"^[0-9]{1,4}$")
     seat: str | None = Field(default=None,pattern=r"^[0-9]{1,4}$")
     seats: list[SeatRef] | None = Field(default=None,min_length=1,max_length=6)
+    offer: str | None = Field(default=None,min_length=1,max_length=200,
+        description="Dokładna nazwa oferty z options.offers[].name. Puste: oferta domyślna KOLEO.")
     bikes: int = Field(default=0,ge=0,le=6,strict=True,description="Liczba rowerów (płatne). Najwyżej tyle, ilu pasażerów.")
     dogs: int = Field(default=0,ge=0,le=6,strict=True,description="Liczba psów (płatne). Najwyżej tyle, ilu pasażerów.")
     luggage: int = Field(default=0,ge=0,le=6,strict=True,description="Sztuki bagażu PONADWYMIAROWEGO (płatne). "
@@ -578,10 +581,10 @@ async def koleo_discounts() -> dict[str, Any]:
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
 async def koleo_add_passenger(first_name: str, last_name: str, birth_date: str, discount: str,
-                              is_child: bool | None=None, discount_card: str | None=None,
+                              is_child: bool | None=None, discount_card: str | list[str] | None=None,
                               confirm_create: bool=False) -> dict[str, Any]:
     """Dodaj nowego pasażera do konta KOLEO. Dane osoby podaje użytkownik (nie zgaduj ich): imię, nazwisko, data
-    urodzenia RRRR-MM-DD i nazwa ulgi z koleo_discounts. Bez confirm_create=true tylko wypełnia formularz i zwraca
+    urodzenia RRRR-MM-DD i nazwa ulgi z koleo_discounts. discount_card to nazwa karty albo lista nazw. Bez confirm_create=true tylko wypełnia formularz i zwraca
     podgląd (nic nie zapisuje). Zapis (confirm_create=true) wywołuj dopiero po wyraźnej zgodzie użytkownika na
     dodanie tej osoby. Nie podawaj numerów dokumentów ani danych płatniczych."""
     if not STATE_FILE.is_file():
@@ -603,7 +606,8 @@ CHANGE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHin
 @mcp.tool(annotations=BROWSER_READ)
 async def koleo_my_tickets(archive: bool=False, limit: int=30) -> dict[str, Any]:
     """Bilety z konta KOLEO: aktywne (domyślnie) albo archiwalne. Dla każdego: ticket_id, trasa, odjazd, pociąg, wagon, miejsca,
-    status (ok, unpaid, returned) i dostępne akcje (np. Zwróć, Wymień, Zmień nazwiska, Wystaw fakturę). Tylko odczyt."""
+    status (ok, unpaid, returned, exchanged) i dostępne akcje (np. Zwróć, Wymień, Zmień nazwiska, Wystaw fakturę).
+    Przy przesiadce legs zawiera każdy pociąg z jego wagonem i miejscami. Tylko odczyt."""
     if not 1<=limit<=100:
         raise ValueError("Limit musi mieścić się w zakresie 1–100.")
     if not STATE_FILE.is_file():
@@ -616,6 +620,45 @@ async def koleo_ticket_details(ticket_id: str) -> dict[str, Any]:
     """Szczegóły kupionego biletu: ważność, klasa, oferta, cena, pociąg, wagon, miejsca. Kodów biletu, kodu awaryjnego i danych osoby
     nie zwraca. ticket_id pochodzi z koleo_my_tickets. Tylko odczyt."""
     return await flow.ticket_details(SESSION,ticket_id)
+
+
+TICKET_IMAGES = STATE_FILE.parent.parent / "tickets"
+TICKET_IMAGE_DAYS = 7
+
+
+def save_ticket_images(folder: Path, ticket_id: str, view: str, images: list[bytes], suffix: str="png") -> list[str]:
+    """Pliki tylko dla właściciela. Starsze niż tydzień znikają przy okazji."""
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    folder.chmod(0o700)
+    for old in folder.iterdir():
+        if re.fullmatch(r"\d+-(?:ticket|code|pdf)-\d+\.(?:png|pdf)", old.name) and time.time() - old.stat().st_mtime > TICKET_IMAGE_DAYS * 86_400:
+            old.unlink(missing_ok=True)
+    paths = []
+    for n, data in enumerate(images, 1):
+        path = folder / f"{ticket_id}-{view}-{n}.{suffix}"
+        path.unlink(missing_ok=True)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(data)
+        paths.append(str(path))
+    return paths
+
+
+@mcp.tool(annotations=BROWSER_READ, structured_output=False)
+async def koleo_show_ticket(ticket_id: str, view: Literal["ticket","code","pdf"]="ticket") -> list[Any]:
+    """Pokaż bilet do kontroli: cały bilet (view="ticket", zawiera dane osoby i kod awaryjny) albo sam kod (view="code"),
+    albo oficjalny PDF spod „Wydrukuj” (view="pdf", zwraca tylko ścieżkę pliku).
+    Przy przesiadce zwraca osobny obraz dla każdego pociągu. Zwraca obrazy i ścieżki plików PNG: pokaż te pliki
+    użytkownikowi. Używaj tylko na jego wyraźną prośbę, kodów nie przepisuj i nikomu nie wysyłaj. Tylko odczyt."""
+    if not STATE_FILE.is_file():
+        return [{"status":"login_required","next_step":"Wywołaj koleo_login(start)."}]
+    out = await (flow.ticket_pdf(SESSION,ticket_id) if view=="pdf" else flow.ticket_codes(SESSION,ticket_id,view))
+    images = out.pop("images",None)
+    if not images:
+        return [out]
+    out["files"] = save_ticket_images(TICKET_IMAGES,out["ticket_id"],view,images,"pdf" if view=="pdf" else "png")
+    if view=="pdf":
+        return [out]
+    return [out, *(Image(data=data,format="png") for data in images)]
 
 
 @mcp.tool(annotations=BROWSER_READ)
@@ -658,6 +701,21 @@ async def koleo_exchange_preview(ticket_id: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=CHANGE)
+async def koleo_edit_passenger(name: str, first_name: str | None=None, last_name: str | None=None,
+                               birth_date: str | None=None, discount: str | None=None, is_child: bool | None=None,
+                               discount_cards: list[str] | None=None, confirm_change: bool=False) -> dict[str, Any]:
+    """Zmień dane pasażera zapisanego w koncie (name: imię z koleo_passengers). Podaj tylko pola do zmiany;
+    discount_cards zastępuje całą listę kart (pusta lista usuwa wszystkie). Bez confirm_change=true tylko podgląd
+    „było → będzie” (zapis zablokowany). Zapis wymaga wyraźnej zgody użytkownika. Właściciela konta nie zmienia
+    i pasażerów nie usuwa."""
+    if not STATE_FILE.is_file():
+        return {"status":"login_required","next_step":"Wywołaj koleo_login(start)."}
+    changes = {"first_name":first_name,"last_name":last_name,"birth_date":birth_date,"discount":discount,
+               "is_child":is_child,"discount_cards":discount_cards}
+    return await flow.edit_passenger(SESSION,name,changes,submit=confirm_change is True)
+
+
+@mcp.tool(annotations=CHANGE)
 async def koleo_change_ticket_names(ticket_id: str, people: list[PersonName], confirm_change: bool=False) -> dict[str, Any]:
     """Zmień imię i nazwisko na bilecie (po jednej osobie na parę pól w oknie KOLEO). UWAGA: KOLEO pozwala na to RAZ, przed
     odjazdem, a po zmianie bilet nie podlega już wymianie. Bez confirm_change=true tylko wypełnia okno i zwraca podgląd z terminem
@@ -684,7 +742,8 @@ async def koleo_start_checkout(request: Purchase) -> dict[str, Any]:
     (np. grupa z różnymi ulgami). bikes, dogs i luggage dokupują rower, psa lub bagaż ponadwymiarowy (domyślnie 0,
     najwyżej po jednym na pasażera). Dopłata zwiększa kwotę, więc max_total_pln musi ją obejmować. Licznik w KOLEO nie
     potwierdza, że w pociągu jest wolne miejsce na rower. Nie tworzy nieopłaconego zamówienia (to robi dopiero koleo_open_summary) i nie płaci.
-    Użyj connection_id z koleo_search."""
+    offer wybiera inną ofertę niż domyślna (np. okresową w Polregio): pokaż użytkownikowi options.offers z cenami
+    i ważnością. Oferty z powrotem (TAM/POWRÓT) serwer nie obsługuje. Użyj connection_id z koleo_search."""
     data,r = checkout_plan(request)
     if not STATE_FILE.is_file():
         return {**data,"status":"login_required","next_step":"Wywołaj koleo_login(start), zaloguj się i ponów."}
@@ -769,6 +828,16 @@ def compare_summary(r: dict, data: dict, observed_class: int | None=None) -> dic
         diffs.append("extras")
     elif shown is None and any(wanted.values()):
         missing.append("extras")
+    if data.get("fare_requested") not in (None, "any") and r.get("fare") != data["fare_requested"]:
+        diffs.append("fare")
+    chosen = data.get("offer_requested")  # zamówienie powstało z wybraną ofertą: request nie może jej pominąć
+    if data.get("offer_conflict") or (chosen and not flow._same_offer(chosen,r.get("offer"))):
+        diffs.append("offer")
+    elif r.get("offer"):
+        if data.get("offer") is None:
+            missing.append("offer")
+        elif not flow._same_offer(data["offer"],r["offer"]):
+            diffs.append("offer")
     hint = data.get("class_icon_hint")
     if data.get("class_number") is None and observed_class is None and hint and hint!=r["class_number"]:
         warn.append("class_icon_differs")  # tylko wskazówka: klasa pozostaje niezweryfikowana
@@ -954,6 +1023,7 @@ async def koleo_prepare_payment(request: Purchase, observed_class: Literal[1,2] 
             "preview":{"origin":summary.get("origin"),"destination":summary.get("destination"),
                        "date":summary.get("date_iso"),"time":summary.get("time_local"),
                        "seats":summary.get("seats"),"fare":summary.get("fare"),"extras":summary.get("extras"),
+                       "offer":summary.get("offer"),
                        "total_pln":f"{total:.2f}"},
             "next_step":"Pokaż użytkownikowi podgląd i poproś o wyraźne potwierdzenie tej kwoty. Dopiero po potwierdzeniu wywołaj koleo_pay_from_balance."}
 
@@ -971,13 +1041,15 @@ async def koleo_pay_from_balance(token: str, confirm_total_pln: str) -> dict[str
     if f"{money(confirm_total_pln):.2f}"!=pending["total"]:
         raise ValueError("Potwierdzona kwota różni się od podglądu. Przerwano bez płatności.")
     async with SESSION.use() as page:
-        fresh = await flow.read_summary(page)
         watched = ("origin","destination","date_iso","time_local","class_number",
-                   "total_pln","seats","extras","extras_source","class_conflict","fare","passengers")
-        if (page.url!=pending["url"] or fresh.get("extras_conflict")
-                or any(fresh.get(k)!=pending["summary"].get(k) for k in watched)):
+                   "total_pln","seats","extras","extras_source","class_conflict","fare","passengers","offer","offer_requested","offer_conflict","fare_requested")
+        async def unchanged() -> bool:
+            fresh = await flow.read_summary(page)
+            return not (page.url!=pending["url"] or fresh.get("extras_conflict")
+                        or any(fresh.get(k)!=pending["summary"].get(k) for k in watched))
+        if not await unchanged():
             return {"status":"changed","paid":False,"note":"Podsumowanie zmieniło się po przygotowaniu. Nie zapłacono."}
-        result = await flow.pay_from_balance(page)
+        result = await flow.pay_from_balance(page, verify=unchanged)
     return {**result,"total_pln":pending["total"],"method":"Konto KOLEO"}
 
 

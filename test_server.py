@@ -443,7 +443,7 @@ class Stdio(unittest.IsolatedAsyncioTestCase):
                 "rank_seats", "prepare_checkout", "get_preferences", "set_preferences", "seat_window", "wagon_note",
                 "koleo_search", "koleo_open_station", "koleo_read_view", "koleo_account", "koleo_start_checkout",
                 "koleo_open_summary", "koleo_check_summary", "koleo_choose_seat", "koleo_ticket_options",
-                "koleo_prepare_payment", "koleo_pay_from_balance", "koleo_passengers", "koleo_discounts", "koleo_add_passenger", "koleo_my_tickets", "koleo_ticket_details",
+                "koleo_prepare_payment", "koleo_pay_from_balance", "koleo_passengers", "koleo_discounts", "koleo_add_passenger", "koleo_my_tickets", "koleo_ticket_details", "koleo_show_ticket", "koleo_edit_passenger",
                 "koleo_refund_preview", "koleo_refund_ticket", "koleo_exchange_preview", "koleo_change_ticket_names", "koleo_ticket_invoice"})
             o = await c.call_tool("koleo_station", {"station": "Łódź Fabryczna", "board": "odjazdy"})
             self.assertEqual(o.structuredContent["url"], "https://koleo.pl/dworzec-pkp/lodz-fabryczna/odjazdy")

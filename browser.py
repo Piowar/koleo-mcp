@@ -234,6 +234,15 @@ class Session:
                     except Exception:
                         pass
 
+    async def side_context(self, **extra):
+        """Osobny kontekst z tą samą sesją (np. większa skala do zrzutu). Wołać wewnątrz use(), zamyka wywołujący."""
+        kwargs = dict(CONTEXT_ARGS, viewport={"width": 1280, "height": 1000}, **extra)
+        if STATE_FILE.is_file():
+            kwargs["storage_state"] = str(STATE_FILE)
+        context = await self._browser.new_context(**kwargs)
+        context.set_default_timeout(20_000)
+        return context
+
     async def reset(self) -> None:
         async with self.lock:
             await self._stop()

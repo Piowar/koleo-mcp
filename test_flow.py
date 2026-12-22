@@ -1,4 +1,5 @@
 """Parsery kroków zakupu na zanonimizowanych fragmentach prawdziwych stron KOLEO. Bez przeglądarki."""
+import contextlib
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -239,6 +240,9 @@ class Extras(unittest.IsolatedAsyncioTestCase):
 
     async def test_summary_confirms_extras_only_with_the_same_total(self):
         page = clickable(Counters({"Rower": 1}))
+        shown = (await flow.read_options(page)).get("offer")
+        started = {k: {"bikes": 1, "max_total_pln": "100"}.get(k) for k in flow.STARTED_FIELDS}
+        flow._OFFER_BY_OPTIONS[page.url] = {"request": started, "shown": shown}  # tak zostawia udany start
         with patch.object(flow, "read_summary", AsyncMock(return_value={"status": "read"})):
             out = await flow.open_summary(page, {"bikes": 1, "max_total_pln": "100"})
         self.assertEqual(out["status"], "summary")
@@ -321,9 +325,9 @@ class Groups(unittest.TestCase):
         self.assertEqual((g["passengers"], g["seat_selection"]), (2, True))
 
     def test_unknown_fare_label_is_not_guessed(self):
-        s = flow.parse_summary_lines(pages_lines("1 × Uczeń 37%\nDo zapłaty\n10,00 zł"))
+        s = flow.parse_summary_lines(pages_lines("1 × Senior 30%\nDo zapłaty\n10,00 zł"))
         self.assertEqual((s["passengers"], s["fare"]), (1, "mixed"))
-        self.assertEqual(s["fares"][0]["label"], "Uczeń 37%")
+        self.assertEqual(s["fares"][0]["label"], "Senior 30%")
 
 
 def pages_lines(text):
@@ -368,6 +372,501 @@ RETURNED = {"text": "Gdańsk Główny - Poznań Główny\nOdjazd:\nwtorek, 3 sie
             "ticket_href": None, "summary_href": None, "actions": []}
 UNPAID = {"text": "Poznań Główny - Leszno\nOdjazd:\nsobota, 15 maja 2027, 08:14\nPR 99999\n08:14 Poznań Główny\n08:58 Leszno\n"
                   "Bilet nieopłacony\nDokonaj płatności", "ticket_href": None, "summary_href": "/summary/777", "actions": ["Dokonaj płatności"]}
+
+
+TRANSFER = {"text": "Poznań Główny - Wrocław Główny\nOdjazd:\npiątek, 14 maja, 06:05\nIC 11111 WZÓR\n→\nZakopane\n"
+                    "06:05 Poznań Główny\n07:15 Leszno\n7\n52\nIC 22222 PRZYKŁAD\n→\nJelenia Góra\n07:45 Leszno\n09:30 Wrocław Główny\n"
+                    "3\n21\nSzczegóły biletu\nWydrukuj", "ticket_href": "/ticket/1", "summary_href": None, "actions": []}
+EXCHANGED = {"text": "Poznań Główny - Wrocław Główny\nOdjazd:\nczwartek, 13 maja, 16:05\nIC 33333 WZÓR\n16:05 Poznań Główny\n"
+                     "18:50 Wrocław Główny\n4\n40\nBilet został wymieniony\nBilet wymieniony na bilety WA000000002",
+             "ticket_href": None, "summary_href": None, "actions": []}
+
+
+def ticket_block(day, start, end, price, train, coach, seat):
+    return (f"Ważny od {start} {day} do {end} {day}\nKlasa 2\nPrzewoźnik PKP Intercity S.A.\n100 km\nD-Promo: 1×51% STU/DOK [99]\n"
+            f"Opłata za przejazd: {price} zł\n{start}\nSTACJA A\n{end}\nSTACJA B\nPociąg: {train}\n"
+            f"Wagon: {coach} Wagon bezprzedziałowy\n1 miejsce do siedzenia: {seat} OKNO\n")
+
+
+TRANSFER_PAGE = ("06:05\nPOZNAŃ GŁÓWNY\n07:15\nLESZNO\n07:45\nLESZNO\n09:30\nWROCŁAW GŁÓWNY\nWystawiono dnia: 10:00 13.05.2027\n"
+                 + ticket_block("14.05.2027", "06:05", "07:15", "30.00", "IC 11111 Wzór", "7", "52")
+                 + ticket_block("14.05.2027", "07:45", "09:30", "12.50", "IC 22222 Przykład", "3", "21"))
+
+
+class TransfersAndExchanges(unittest.TestCase):
+    def test_card_keeps_each_train_with_its_own_coach_and_seats(self):
+        t = flow.parse_ticket_card(TRANSFER)
+        self.assertEqual((t["coach"], t["seats"], t["train"]), ("7", ["52"], "IC 11111 WZÓR"))
+        self.assertEqual([(x["train"], x["coach"], x["seats"], x["continues_to"]) for x in t["legs"]],
+                         [("IC 11111 WZÓR", "7", ["52"], "Zakopane"), ("IC 22222 PRZYKŁAD", "3", ["21"], "Jelenia Góra")])
+        self.assertEqual(t["times"], [{"time": "06:05", "station": "Poznań Główny"},
+                                      {"time": "09:30", "station": "Wrocław Główny"}])
+
+    def test_exchanged_ticket_is_not_ok(self):
+        self.assertEqual(flow.parse_ticket_card(EXCHANGED)["status"], "exchanged")
+
+    def test_details_of_transfer_ticket(self):
+        d = flow.parse_ticket_page(TRANSFER_PAGE)
+        self.assertEqual([(x["train"], x["coach"], x["seats"], x["price_pln"]) for x in d["legs"]],
+                         [("IC 11111 Wzór", "7", "52 OKNO", "30.00"), ("IC 22222 Przykład", "3", "21 OKNO", "12.50")])
+        self.assertEqual((d["price_pln"], d["valid_from"], d["valid_to"], d["distance_km"]),
+                         ("42.50", "06:05 14.05.2027", "09:30 14.05.2027", "200"))
+        self.assertEqual([x["station"] for x in d["stops"]], ["POZNAŃ GŁÓWNY", "WROCŁAW GŁÓWNY"])
+        self.assertEqual(d["stops"][-1]["time"], "09:30")
+
+    def test_pupil_fare_is_checked(self):
+        self.assertEqual(flow.fare_of("Uczeń (do 24 lat)"), "pupil")
+        s = flow.parse_summary_lines(pages_lines("1 × Uczeń 37%\nDo zapłaty\n10,00 zł"))
+        self.assertEqual(s["fare"], "pupil")
+        import server
+        self.assertEqual(server.Preferences(fare="pupil").fare, "pupil")
+
+
+import base64
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+PNG_SRC = "data:image/png;base64," + base64.b64encode(PNG).decode()
+
+
+def code_block(src, train):
+    return (f'<section><p>Ważny od 06:05 14.05.2027 do 07:15 14.05.2027</p><div class="qr-code"><img src="{src}" width="200" height="200"></div>'
+            f'<p>Pociąg: {train}</p></section>')
+
+
+class ShowTicket(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from playwright.async_api import async_playwright
+        self.pw = await async_playwright().start()
+        self.browser = await self.pw.chromium.launch(headless=True)
+        self.page = await self.browser.new_page()
+
+    async def asyncTearDown(self):
+        await self.browser.close()
+        await self.pw.stop()
+
+    async def test_codes_are_the_original_images_in_page_order(self):
+        await self.page.set_content("<header>saldo 1,00 zł</header>" + code_block(PNG_SRC, "IC 1") + code_block(PNG_SRC, "IC 2"))
+        self.assertEqual(await flow.collect_codes(self.page, "code"), [PNG, PNG])
+
+    async def test_whole_ticket_is_a_screenshot_of_each_block(self):
+        await self.page.set_content("<header style='height:900px'>saldo</header>" + code_block(PNG_SRC, "IC 1"))
+        shots = await flow.collect_codes(self.page, "ticket")
+        self.assertEqual(len(shots), 1)
+        self.assertTrue(shots[0].startswith(b"\x89PNG"))
+        height = int.from_bytes(shots[0][20:24], "big")
+        self.assertLess(height, 600)  # sam bilet, bez nagłówka strony
+
+    async def test_wrapper_without_height_is_skipped(self):
+        # tak układa się prawdziwa strona: otoczka biletu ma wysokość 0, a zawartość opływa
+        await self.page.set_content(
+            "<div style='width:900px;min-height:400px'><div style='height:0'>"
+            f"<div style='float:left'><p>Ważny od 06:05 14.05.2027</p><p>Pociąg: IC 1</p></div>"
+            f"<div style='float:left' class='qr-code'><img src='{PNG_SRC}' width='200' height='200'></div></div></div>")
+        shots = await flow.collect_codes(self.page, "ticket")
+        self.assertEqual(len(shots), 1)
+
+    async def test_no_code_or_foreign_source_gives_nothing(self):
+        for html in ("<p>brak</p>", code_block("https://example.invalid/x.png", "IC 1")):
+            await self.page.set_content(html)
+            self.assertEqual(await flow.collect_codes(self.page, "code"), [])
+
+
+PDF = b"%PDF-1.4 sztuczny"
+
+
+def orders_page(body_js):
+    return ('<div><a href="/ticket/4">Szczegóły</a><button onclick="fetch(\'/v2/main/orders/mobile/40\')">Wydrukuj</button></div>'
+            f'<div><a href="/ticket/5">Szczegóły</a><button onclick="{body_js}">Wydrukuj</button></div>')
+
+
+def offer_tile(name, price, checked=False, hidden=False, onclick=""):
+    return (f'<label class="tile" style="{"display:none" if hidden else ""}"><input type="radio" name="offer" {"checked" if checked else ""} '
+            f'onclick="{onclick}"><p class="offer-radio__names">{name}</p><p class="offer-radio__validity">Ważny 7 dni</p><p>{price} zł</p></label>')
+
+
+OFFERS = (offer_tile("Bilet TYGODNIOWY TAM I POWRÓT", "165,50", checked=False) + offer_tile("Taryfa zwykła", "7,74", checked=True)
+          + offer_tile("Bilet TYGODNIOWY TAM", "82,75", hidden=True)
+          + offer_tile("PRZEJAZD TAM/POWRÓT", "21,36", onclick="document.getElementById('d').hidden=false")
+          + offer_tile("Dubel", "1,00") + offer_tile("Dubel", "2,00")
+          + """<span onclick="document.querySelectorAll('.tile').forEach(e=>e.style.display='')">Pokaż więcej</span>"""
+          + '<div id="d" hidden><div class="dialog-window__backdrop" style="position:fixed;inset:0"></div><p>Data powrotu</p></div>')
+
+
+class Offers(ShowTicket):
+    async def selected(self):
+        raw = await self.page.evaluate(flow.OPTIONS_JS)
+        return [o["name"] for o in flow.parse_offers(raw["offers"]) if o["selected"]]
+
+    async def test_exact_name_wins_over_longer_one_and_hidden_offers_are_expanded(self):
+        await self.page.set_content(OFFERS)
+        out = await flow.select_offer(self.page, "bilet tygodniowy tam")
+        self.assertEqual((out["status"], await self.selected()), ("ok", ["Bilet TYGODNIOWY TAM"]))
+
+    async def test_unknown_duplicated_and_return_offers_are_refused(self):
+        for name, status in (("Bilet TYGODNIOWY", "offer_unavailable"), ("Dubel", "offer_ambiguous"),
+                             ("PRZEJAZD TAM/POWRÓT", "offer_needs_return")):
+            await self.page.set_content(OFFERS)
+            self.assertEqual((await flow.select_offer(self.page, name))["status"], status, name)
+
+    async def test_offers_have_clean_name_and_price(self):
+        await self.page.set_content(OFFERS)
+        first = flow.parse_offers((await self.page.evaluate(flow.OPTIONS_JS))["offers"])[0]
+        self.assertEqual(first, {"name": "Bilet TYGODNIOWY TAM I POWRÓT", "validity": "Ważny 7 dni", "fare_label": None,
+                                 "price_pln": "165.50", "selected": False})
+
+
+class OfferGuards(unittest.TestCase):
+    def test_wrong_offer_blocks_the_next_step(self):
+        options = {"offer": "Bilet TYGODNIOWY TAM I POWRÓT", "total_pln": "165.50", "extras": {}}
+        out = flow.options_block(options, {"offer": "Bilet TYGODNIOWY TAM", "max_total_pln": "200"})
+        self.assertEqual(out["status"], "offer_mismatch")
+        self.assertIsNone(flow.options_block(options, {"offer": "bilet tygodniowy tam i powrót", "max_total_pln": "200"}))
+
+    def test_summary_needs_the_offer_confirmed(self):
+        import server
+        case = SummaryWithExtras()
+        request = case.request(offer="Taryfa zwykła")
+        data = case.data()
+        self.assertIn("offer", server.compare_summary(request, data, observed_class=2)["unverified"])
+        self.assertIn("offer", server.compare_summary(request, {**data, "offer": "Inna"}, observed_class=2)["differences"])
+        ok = server.compare_summary(request, {**data, "offer": "Taryfa zwykła"}, observed_class=2)
+        self.assertNotIn("offer", ok["unverified"] + ok["differences"])
+
+
+FORM_PAGE = """<main><form onsubmit="save(); return false">
+<div id="portrait"><input type="search"></div>
+<label for="f">Imię</label><input id="f" type="text"><label for="l">Nazwisko</label><input id="l" type="text">
+<input placeholder="Dzień" type="number"><div class="form-date__month"><span class="vs__selected"></span><input type="search" data-k="month"></div>
+<input placeholder="Rok" type="number">
+<div class="x_child_y"><span class="vs__selected"></span><input type="search" data-k="child"></div>
+<div class="form-discount"><span class="form-discount__name"></span><input type="search" data-k="discount"></div>
+<div class="form-discount-cards"><input type="search" data-k="card"><div id="cards"></div></div>
+<button type="submit">Zachowaj zmiany</button></form><ul id="opts"></ul></main>
+<script>
+const LISTS = {month:['Styczeń','Marzec'], child:['Nie','Tak'], discount:['Student (do 26 lat)','Uczeń (do 24 lat)'],
+  card:['REGIOkarta','Karta Dawcy','Karta Łodzianina']};
+let st = JSON.parse(localStorage.getItem('p') || 'null') || {first:'Ala', last:'Testowa', day:'2', year:'2006', month:'Marzec',
+  child:'Nie', discount:'Uczeń (do 24 lat)', cards:['Karta Łodzianina']};
+const $ = q => document.querySelector(q);
+function draw() {
+  $('.form-date__month .vs__selected').textContent = st.month; $('.x_child_y .vs__selected').textContent = st.child;
+  $('.form-discount__name').textContent = st.discount;
+  $('#cards').innerHTML = st.cards.map((c, i) => `<span><span class="discount-card__name">${c}</span><button type="button" class="discount-card__remove" data-i="${i}">Usuń</button></span>`).join('');
+  document.querySelectorAll('.discount-card__remove').forEach(b => b.onclick = () => { st.cards.splice(+b.dataset.i, 1); draw(); });
+}
+document.querySelectorAll('input[data-k]').forEach(i => i.onclick = () => {
+  $('#opts').innerHTML = ''; for (const v of LISTS[i.dataset.k]) { const o = document.createElement('li'); o.setAttribute('role', 'option'); o.textContent = v;
+    o.onclick = () => { if (i.dataset.k === 'card') st.cards.push(v); else st[i.dataset.k] = v; $('#opts').innerHTML = ''; draw(); }; $('#opts').append(o); } });
+$('#f').value = st.first; $('#l').value = st.last; $('[placeholder="Dzień"]').value = st.day; $('[placeholder="Rok"]').value = st.year; draw();
+function save() { st.first = $('#f').value; st.last = $('#l').value; st.day = $('[placeholder="Dzień"]').value; st.year = $('[placeholder="Rok"]').value;
+  localStorage.setItem('p', JSON.stringify(st)); }
+</script>"""
+LIST_PAGE = """<main><p>Właściciel Konta</p><p>Student (do 26 lat)</p><button class="tile-passenger__action" onclick="location='/my/account'">EDYTUJ</button>
+<p>Ala Testowa</p><p>Uczeń (do 24 lat)</p><button class="tile-passenger__action" onclick="location='/my/passengers/edit/7'">EDYTUJ</button></main>"""
+
+
+class FakeSession:
+    def __init__(self, page):
+        self.page, self.context = page, page.context
+
+    @contextlib.asynccontextmanager
+    async def use(self):
+        yield self.page
+
+    async def open(self, page, url, ready=None):
+        await page.goto(url)
+
+    async def on_account(self, page):
+        return True
+
+
+class EditPassenger(ShowTicket):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+
+        async def handle(route):
+            body = LIST_PAGE if route.request.url.endswith("/my/passengers") else FORM_PAGE
+            await route.fulfill(body='<meta charset="utf-8">' + body, content_type="text/html; charset=utf-8")
+        await self.page.route("https://koleo.pl/**", handle)
+        self.session = FakeSession(self.page)
+
+    async def edit(self, submit=False, name="Ala", **changes):
+        return await flow.edit_passenger(self.session, name, changes, submit)
+
+    async def test_preview_shows_before_and_after_and_saves_nothing(self):
+        out = await self.edit(discount="Student", discount_cards=["REGIOkarta", "Karta Dawcy"])
+        self.assertEqual((out["status"], out["saved"]), ("preview", False))
+        self.assertEqual((out["before"]["discount"], out["after"]["discount"]), ("Uczeń (do 24 lat)", "Student (do 26 lat)"))
+        self.assertEqual((out["before"]["cards"], out["after"]["cards"]), (["Karta Łodzianina"], ["REGIOkarta", "Karta Dawcy"]))
+        self.assertEqual((await self.edit(discount="Student"))["before"]["discount"], "Uczeń (do 24 lat)")
+
+    async def test_save_is_verified_by_reading_the_form_again(self):
+        out = await self.edit(submit=True, last_name="Nowak", discount_cards=[])
+        self.assertEqual((out["status"], out["saved"], out["after"]["cards"], out["after"]["name"]), ("updated", True, [], "Ala N."))
+
+    async def test_birth_date_change_is_saved(self):
+        out = await self.edit(submit=True, birth_date="2005-01-09")
+        self.assertEqual((out["status"], out["birth_date_changed"], out["after"]["birth_year"]), ("updated", True, "2005"))
+
+    async def test_owner_unknown_person_and_unknown_card(self):
+        self.assertEqual((await self.edit(name="Właściciel", discount="Uczeń"))["status"], "owner_not_editable")
+        self.assertEqual((await self.edit(name="Ola", discount="Uczeń"))["status"], "passenger_unknown")
+        out = await self.edit(submit=True, discount_cards=["Nie ma takiej"])
+        self.assertEqual((out["status"], out["saved"]), ("form_incomplete", False))
+
+
+class OfferGate(unittest.IsolatedAsyncioTestCase):
+    """Przed drugim „Dalej” strona musi mieć ofertę z udanego startu dla tego samego request."""
+
+    def setUp(self):
+        flow._OFFER_BY_OPTIONS.clear()
+
+    def page(self):
+        return clickable(Counters())
+
+    async def summary(self, page, offer=None):
+        opts = {"status": "read", "mode": "preference", "selected": [], "needed": 1, "picked": None, "extras": {},
+                "total_pln": "10.00", "offer": "Tygodniowy", "class": 2}
+        with patch.object(flow, "read_options", AsyncMock(return_value=opts)), \
+             patch.object(flow, "read_summary", AsyncMock(return_value={})):
+            return await flow.open_summary(page, {"offer": offer, "passengers": 1, "max_total_pln": "50"})
+
+    async def step(self, page, offer, chosen="ok"):
+        opts = {"offers": [{"name": "x"}], "offer": "Tygodniowy", "total_pln": "10.00", "extras": {}}
+        with patch.object(flow, "read_options", AsyncMock(return_value=opts)), \
+             patch.object(flow, "expand_offers", AsyncMock()), \
+             patch.object(flow, "select_offer", AsyncMock(return_value={"status": chosen})), \
+             patch.object(flow, "apply_controls", AsyncMock(return_value={})), \
+             patch.object(flow, "set_extras", AsyncMock(return_value={"ok": True})):
+            return await flow.options_step(page, {"offer": offer, "passengers": 1, "max_total_pln": "50"}, {})
+
+    async def test_request_without_the_chosen_offer_is_refused(self):
+        page = self.page()
+        await self.step(page, "Tygodniowy")
+        self.assertEqual((await self.summary(page))["status"], "offer_unconfirmed")
+        page.button.first.click.assert_not_awaited()
+        self.assertEqual((await self.summary(page, "Tygodniowy"))["status"], "summary")
+
+    async def test_failed_selection_leaves_nothing_to_confirm(self):
+        page = self.page()
+        await self.step(page, None)
+        await self.step(page, "PRZEJAZD TAM/POWRÓT", "offer_needs_return")
+        for offer in (None, "Tygodniowy", "PRZEJAZD TAM/POWRÓT"):
+            self.assertNotEqual((await self.summary(page, offer))["status"], "summary", offer)
+        page.button.first.click.assert_not_awaited()
+
+
+class HiddenOffers(ShowTicket):
+    async def test_expanding_shows_all_offers_with_tariff(self):
+        await self.page.set_content(OFFERS)
+        await flow.expand_offers(self.page)
+        visible = await self.page.locator("label.tile:visible").count()
+        self.assertEqual(visible, 6)
+
+    def test_tariff_is_read_from_the_tile(self):
+        raw = [{"label": "Bilet MIESIĘCZNY TAM Ważny miesiąc 97,51 zł REG STU/DOK 51 %", "selected": False},
+               {"label": "Bilet TYGODNIOWY TAM 82,75 zł REG Normalny", "selected": False},
+               {"label": "Taryfa zwykła 7,74 zł", "selected": True}]
+        self.assertEqual([o["fare_label"] for o in flow.parse_offers(raw)], ["STU/DOK 51 %", "Normalny", None])
+
+
+class ReviewRound(unittest.IsolatedAsyncioTestCase):
+    def test_offer_of_the_order_cannot_be_dropped_or_swapped(self):
+        import server
+        case = SummaryWithExtras()
+        data = {**case.data(), "offer": "Tygodniowy", "offer_requested": "Tygodniowy"}
+        self.assertIn("offer", server.compare_summary(case.request(), data, observed_class=2)["differences"])
+        lost = {**case.data(), "offer_conflict": True}
+        self.assertIn("offer", server.compare_summary(case.request(), lost, observed_class=2)["differences"])
+
+    async def test_summary_marks_offer_conflict_when_total_changes(self):
+        page = Page("https://koleo.pl/summary/901", SUMMARY_TEXT)
+        flow._OFFER_BY_SUMMARY[page.url] = {"offer": "Tygodniowy", "requested": "Tygodniowy", "total_pln": "1.00"}
+        out = await flow.read_summary(page)
+        self.assertEqual((out.get("offer_conflict"), out.get("offer_requested")), (True, "Tygodniowy"))
+
+    async def test_other_connection_cannot_use_the_started_page(self):
+        flow._OFFER_BY_OPTIONS.clear()
+        gate = OfferGate()
+        page = gate.page()
+        await gate.step(page, None)
+        opts = {"mode": "preference", "selected": [], "needed": 1, "picked": None, "extras": {}, "total_pln": "10.00",
+                "offer": "Tygodniowy", "class": 2}
+        with patch.object(flow, "read_options", AsyncMock(return_value=opts)):
+            out = await flow.open_summary(page, {"connection_id": "inne", "max_total_pln": "50"})
+        self.assertEqual(out["status"], "offer_unconfirmed")
+        page.button.first.click.assert_not_awaited()
+
+    def test_tariff_and_missing_total_block_a_chosen_offer(self):
+        options = {"offer": "T", "total_pln": "10.00", "extras": {},
+                   "offers": [{"name": "T", "fare_label": "Normalny", "selected": True}]}
+        request = {"offer": "T", "max_total_pln": "50", "fare": "student"}
+        self.assertEqual(flow.options_block(options, request)["status"], "offer_fare_mismatch")
+        self.assertIsNone(flow.options_block(options, {**request, "fare": "any"}))
+        self.assertEqual(flow.options_block({**options, "total_pln": None}, {**request, "fare": "any"})["status"], "total_unknown")
+
+    def test_trains_with_polish_letters_keep_their_leg(self):
+        card = {"text": "A - B\nOdjazd:\npiątek, 14 maja, 06:05\nŁKA 12345\n06:05 A\n07:15 C\n1\n2\nIC 22222 WZÓR\n07:45 C\n09:30 B\n5\n22"}
+        self.assertEqual([x["train"] for x in flow.parse_ticket_card(card)["legs"]], ["ŁKA 12345", "IC 22222 WZÓR"])
+
+    def test_cleanup_removes_only_own_files(self):
+        import os, tempfile
+        from pathlib import Path
+        import server
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp) / "moje-zdjecie.png"
+            other.write_bytes(PNG)
+            os.utime(other, (0, 0))
+            server.save_ticket_images(Path(tmp), "5", "code", [PNG])
+            self.assertTrue(other.exists())
+
+
+class ReviewPages(ShowTicket):
+    async def test_radio_state_wins_over_css_class(self):
+        await self.page.set_content('<label class="is-selected"><input type="radio" name="offer">A 1,00 zł</label>'
+                                    '<label><input type="radio" name="offer" checked>B 2,00 zł</label>')
+        offers = flow.parse_offers((await self.page.evaluate(flow.OPTIONS_JS))["offers"])
+        self.assertEqual([o["selected"] for o in offers], [False, True])
+
+    async def test_action_of_a_neighbouring_ticket_is_never_used(self):
+        await self.page.set_content('<div id="list"><div><a href="/ticket/5">5</a></div>'
+                                    '<div><a href="/ticket/4">4</a><button>Wydrukuj</button></div></div>')
+        self.assertEqual(await self.page.locator(flow._card_xpath("5", "Wydrukuj")).count(), 0)
+        self.assertEqual(await self.page.locator(flow._card_xpath("4", "Wydrukuj")).count(), 1)
+
+    async def test_screenshot_never_covers_two_tickets(self):
+        one = f"<div class='qr-code'><img src='{PNG_SRC}' width='100' height='100'></div>"
+        await self.page.set_content("<div style='height:900px'><p>Ważny od</p><p>Pociąg: X</p>"
+                                    f"<div style='height:50px'>{one}</div><div style='height:50px'>{one}</div></div>")
+        self.assertEqual(await flow.collect_codes(self.page, "ticket"), [])
+
+
+class ReviewEdit(EditPassenger):
+    async def test_form_of_another_person_is_not_saved(self):
+        with patch.object(flow, "FORM_JS", "() => ({first_name:'Kto', last_name:'Inny', day:'1', month:'Marzec', year:'2000',"
+                                           " is_child:'Nie', discount:'x', cards:[]})"):
+            out = await self.edit(submit=True, discount="Student")
+        self.assertEqual((out["status"], out["saved"]), ("passenger_mismatch", False))
+
+    async def test_ignored_change_is_not_reported_as_done(self):
+        with patch.object(flow, "_choose", AsyncMock(return_value=(True, []))):
+            out = await self.edit(submit=True, discount="Student")
+        self.assertEqual((out["status"], out["saved"]), ("form_incomplete", False))
+
+
+class ReviewRoundTwo(unittest.IsolatedAsyncioTestCase):
+    def test_tariff_of_the_default_offer_and_pupil(self):
+        options = lambda label: {"offer": "T", "total_pln": "10.00", "extras": {},
+                                 "offers": [{"name": "T", "fare_label": label, "selected": True}]}
+        request = {"max_total_pln": "50", "fare": "student"}
+        self.assertEqual(flow.options_block(options("Normalny"), request)["status"], "offer_fare_mismatch")
+        for label in ("UCZ 37 %", "Uczeń 37%"):
+            self.assertIsNone(flow.options_block(options(label), {**request, "fare": "pupil"}), label)
+        self.assertEqual(flow.parse_offers([{"label": "X 1,00 zł Uczeń 37%", "selected": True}])[0]["fare_label"], "Uczeń 37%")
+
+    def test_fare_of_the_order_cannot_be_relaxed(self):
+        import server
+        case = SummaryWithExtras()
+        data = {**case.data(), "fare_requested": "student"}
+        for fare in ("normal", "any"):
+            self.assertIn("fare", server.compare_summary({**case.request(), "fare": fare}, data, observed_class=2)["differences"])
+
+    async def test_order_with_unconfirmed_page_keeps_its_requirements(self):
+        flow._OFFER_BY_SUMMARY.clear()
+        flow._PENDING_ORDER.clear()
+        flow._PENDING_ORDER.update({"offer": "Tygodniowy", "requested": "Tygodniowy", "fare": "student", "total_pln": "1.00"})
+        out = await flow.read_summary(Page("https://koleo.pl/summary/902", SUMMARY_TEXT))
+        self.assertEqual((out["offer_requested"], out["fare_requested"], out["offer_conflict"]), ("Tygodniowy", "student", True))
+        self.assertEqual(flow._PENDING_ORDER, {})
+
+    async def test_change_after_choosing_the_wallet_stops_payment(self):
+        radio, pay = MagicMock(), MagicMock(click=AsyncMock())
+        radio.count, radio.is_disabled = AsyncMock(return_value=1), AsyncMock(return_value=False)
+        radio.locator.return_value.click = AsyncMock()
+        page = MagicMock(url="https://koleo.pl/summary/903", wait_for_timeout=AsyncMock())
+        page.locator.return_value, page.get_by_role.return_value = radio, pay
+        with patch.object(flow, "payment_state", AsyncMock(return_value={"selected": "koleowallet"})):
+            out = await flow.pay_from_balance(page, verify=AsyncMock(return_value=False))
+        self.assertEqual((out["status"], out["paid"]), ("changed", False))
+        pay.click.assert_not_awaited()
+
+    async def test_read_only_guard_passes_reads_to_earlier_handlers(self):
+        context, route = AsyncMock(), AsyncMock()
+        route.request.method = "GET"
+        async with flow.read_only(context):
+            await context.route.call_args.args[1](route)
+        route.fallback.assert_awaited_once()
+        route.continue_.assert_not_awaited()
+
+
+class ReviewPagesTwo(ShowTicket):
+    async def test_hidden_codes_are_not_returned(self):
+        await self.page.set_content(code_block(PNG_SRC, "IC 1") + f"<div hidden class='qr-code'><img src='{PNG_SRC}'></div>")
+        self.assertEqual(len(await flow.collect_codes(self.page, "code")), 1)
+
+    async def test_redirect_to_another_ticket_shows_nothing(self):
+        async def handle(route):
+            body = "<script>history.replaceState(null, '', '/ticket/4')</script>" + code_block(PNG_SRC, "IC 1")
+            await route.fulfill(body='<meta charset="utf-8">' + body, content_type="text/html; charset=utf-8")
+        context = await self.browser.new_context()
+        await context.route("https://koleo.pl/**", handle)
+        session = FakeSession(self.page)
+        session.side_context = AsyncMock(return_value=context)
+        out = await flow.ticket_codes(session, "5", "code")
+        self.assertEqual((out["status"], "images" in out), ("wrong_ticket", False))
+
+
+class ReviewEditTwo(EditPassenger):
+    async def test_preview_leaves_no_filled_form_behind(self):
+        await self.edit(discount="Student")
+        self.assertEqual(self.page.url, "about:blank")
+
+
+class PrintedTicket(ShowTicket):
+    async def serve(self, pdf):
+        async def handle(route):
+            url = route.request.url
+            if "orders/mobile/50" in url:
+                await route.fulfill(body=pdf, content_type="application/pdf")
+            elif "orders/mobile/" in url:
+                await route.fulfill(body=b"%PDF cudzy", content_type="application/pdf")
+            else:
+                await route.fulfill(body=orders_page("fetch('/v2/main/orders/mobile/50')"),
+                                    content_type="text/html; charset=utf-8")
+        await self.page.route("https://t.invalid/**", handle)
+        await self.page.goto("https://t.invalid/my/orders")
+
+    async def test_prints_the_requested_ticket_only(self):
+        await self.serve(PDF)
+        self.assertEqual(await flow.print_pdf(self.page, "5"), PDF)
+
+    async def test_missing_button_or_wrong_content_gives_nothing(self):
+        await self.serve(b"<html>blad</html>")
+        self.assertIsNone(await flow.print_pdf(self.page, "5"))
+        self.assertIsNone(await flow.print_pdf(self.page, "999"))
+
+
+class SavedTicketImages(unittest.TestCase):
+    def test_private_files_and_old_ones_removed(self):
+        import os, stat, tempfile
+        from pathlib import Path
+        import server
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "tickets"
+            folder.mkdir()
+            old = folder / "1-code-1.png"
+            old.write_bytes(PNG)
+            os.utime(old, (0, 0))
+            paths = server.save_ticket_images(folder, "5", "code", [PNG, PNG])
+            self.assertEqual([Path(p).name for p in paths], ["5-code-1.png", "5-code-2.png"])
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(Path(paths[0]).stat().st_mode), 0o600)
+            self.assertFalse(old.exists())
+            stale = folder / "1-pdf-1.pdf"
+            stale.write_bytes(PDF)
+            os.utime(stale, (0, 0))
+            pdf = server.save_ticket_images(folder, "5", "pdf", [PDF], "pdf")
+            self.assertEqual([Path(p).name for p in pdf], ["5-pdf-1.pdf"])
+            self.assertFalse(stale.exists())
 
 
 class Tickets(unittest.TestCase):

@@ -6,7 +6,9 @@ Płatność jest wyłącznie z Konta KOLEO (radio „koleowallet”).
 """
 from __future__ import annotations
 
+import base64
 import json
+from decimal import Decimal
 import re
 from datetime import date
 
@@ -169,7 +171,11 @@ async def select_passengers(page, wanted: list[str]) -> dict:
 
 def fare_of(label: str) -> str | None:
     low = label.lower()
-    return "student" if low.startswith("student") else "normal" if "normaln" in low else None
+    if low.startswith("student"):
+        return "student"
+    if low.startswith("uczeń"):
+        return "pupil"
+    return "normal" if "normaln" in low else None
 
 
 def parse_departure(text: str | None) -> tuple[str | None, str | None]:
@@ -249,7 +255,12 @@ OPTIONS_JS = """() => {
   const radios = name => [...document.querySelectorAll(`input[type=radio][name="${name}"]`)].map(i => ({
     value: i.value, checked: i.checked, label: txt(lab(i).innerText), selected: i.checked || /is-selected/.test(lab(i).className)}));
   const nr = ph => [...document.querySelectorAll(`input[placeholder="${ph}"]`)].map(i => i.value);
-  return {place_type: radios('place_type'), mode: radios('reservation_mode'), offers: radios('offer'),
+  const offers = [...document.querySelectorAll('input[type=radio][name="offer"]')].map(i => {
+    const l = lab(i), part = c => txt((l.querySelector(c) || {}).textContent);
+    return {label: txt(l.innerText || l.textContent), name: part('.offer-radio__names'), validity: part('.offer-radio__validity'),
+            selected: i.checked};
+  });
+  return {place_type: radios('place_type'), mode: radios('reservation_mode'), offers,
           wagons: nr('Nr wagonu'), seats: nr('Nr miejsca'),
           extras: [...document.querySelectorAll('.travel-options-spinbutton [role=spinbutton]')].map(e => ({
             name: e.getAttribute('aria-label'), count: Number(e.getAttribute('aria-valuenow')),
@@ -266,6 +277,49 @@ def parse_extras(raw: list[dict]) -> dict:
             out[key] = {"count": counter["count"], "max": counter["max"],
                         "price_pln": pages.pln(re.search(pages.PRICE, counter.get("text") or ""))}
     return out
+
+
+def parse_offers(raw: list[dict]) -> list[dict]:
+    out = []
+    for o in raw:
+        price = re.search(pages.PRICE, o["label"])
+        fare = re.search(r"(Normalny|(?:Uczeń|Student) ?\d{1,3} ?%|[A-ZŁŚŻ]{2,}(?:/[A-ZŁŚŻ]+)* ?\d{1,3} ?%)\s*$", o["label"])
+        out.append({"fare_label": fare[1] if fare else None, "name": o.get("name") or re.split(r"\s+\d{1,6}\s*,\s*\d{2}\s*zł", o["label"])[0].strip(),
+                    "validity": o.get("validity") or None, "price_pln": pages.pln(price), "selected": o["selected"]})
+    return out
+
+
+def _same_offer(a: str | None, b: str | None) -> bool:
+    return " ".join((a or "").split()).casefold() == " ".join((b or "").split()).casefold()
+
+
+async def expand_offers(page) -> None:
+    """Pokaż oferty schowane pod „Pokaż więcej” (m.in. miesięczne ze zniżką)."""
+    more = page.get_by_text("Pokaż więcej", exact=True)
+    for i in range(await more.count()):
+        if await more.nth(i).is_visible():
+            await more.nth(i).click(timeout=4_000)
+            await page.wait_for_timeout(600)
+
+
+async def select_offer(page, name: str) -> dict:
+    """Wybierz ofertę o dokładnie tej nazwie. Oferty wymagającej kursu powrotnego serwer nie obsługuje."""
+    await expand_offers(page)
+    offers = parse_offers((await page.evaluate(OPTIONS_JS))["offers"])
+    found = [i for i, o in enumerate(offers) if _same_offer(o["name"], name)]
+    if len(found) != 1:
+        return {"status": "offer_ambiguous" if found else "offer_unavailable",
+                "offers": [{k: o[k] for k in ("name", "validity", "price_pln", "fare_label")} for o in offers]}
+    if not offers[found[0]]["selected"]:
+        await page.locator('label:has(input[name="offer"])').nth(found[0]).click(timeout=4_000)
+        await page.wait_for_timeout(1500)
+        back = page.get_by_text("Data powrotu")
+        if await back.count() and await back.first.is_visible():
+            await page.keyboard.press("Escape")
+            return {"status": "offer_needs_return"}
+    now = parse_offers((await page.evaluate(OPTIONS_JS))["offers"])
+    ok = len(now) == len(offers) and now[found[0]]["selected"]
+    return {"status": "ok" if ok else "offer_failed"}
 
 
 async def read_options(page) -> dict:
@@ -298,11 +352,7 @@ async def read_options(page) -> dict:
                for i, l in enumerate(lines) if (m := re.fullmatch(r"Wagon (\d{1,4})", l))]
     total = next((pages.pln(re.fullmatch(pages.PRICE, lines[i + 1])) for i, l in enumerate(lines)
                   if l == "Razem" and i + 1 < len(lines)), None)
-    offers = []
-    for o in raw["offers"]:
-        price = re.search(pages.PRICE, o["label"])
-        offers.append({"name": re.split(r"\s+\d{1,6}\s*,\s*\d{2}\s*zł", o["label"])[0].strip(),
-                       "price_pln": pages.pln(price), "selected": o["selected"]})
+    offers = parse_offers(raw["offers"])
     offer = next((o["name"] for o in offers if o["selected"]), None) or next(
         (lines[i + 1] for i, l in enumerate(lines) if l == "Wybrana oferta" and i + 1 < len(lines)), None)
     return {"status": "read", "class": cls, "mode": mode, "layout": layout, "available_layouts": available_layouts,
@@ -347,6 +397,16 @@ async def set_extras(page, r: dict) -> dict:
 
 def options_block(options: dict, r: dict) -> dict | None:
     """Powód, dla którego nie wolno iść dalej: dodatki inne niż w request albo kwota ponad limit."""
+    if r.get("offer") and not _same_offer(options.get("offer"), r["offer"]):
+        return {"status": "offer_mismatch", "offer_requested": r["offer"], "offer_on_page": options.get("offer"),
+                "note": "Zaznaczona jest inna oferta niż w request. Powtórz koleo_start_checkout z tym samym request."}
+    if r.get("fare") not in (None, "any"):
+        label = next((o.get("fare_label") for o in options.get("offers", []) if o.get("selected")), None)
+        kind = (None if not label else "normal" if label == "Normalny" else "student" if label.upper().startswith("STU")
+                else "pupil" if label.upper().startswith("UCZ") else "other")
+        if kind and kind != r["fare"]:
+            return {"status": "offer_fare_mismatch", "offer_fare": label, "fare_requested": r["fare"],
+                    "note": "Taryfa oferty jest inna niż w request, więc nie tworzę zamówienia."}
     wanted = {k: r.get(k) or 0 for k in EXTRAS}
     shown = {k: options.get("extras", {}).get(k, {}).get("count", 0) for k in EXTRAS}
     if shown != wanted:
@@ -356,13 +416,29 @@ def options_block(options: dict, r: dict) -> dict | None:
     if limit and total is not None and pages.money(total) > pages.money(limit):
         return {"status": "over_limit", "total_pln": total, "max_total_pln": limit,
                 "note": "Kwota w Opcjach podróży przekracza limit. Usuń dodatek albo podnieś max_total_pln."}
-    if total is None and any(wanted.values()):
-        return {"status": "total_unknown", "note": "Nie odczytano kwoty z dodatkami, więc nie idę dalej."}
+    if total is None and (any(wanted.values()) or r.get("offer")):
+        return {"status": "total_unknown", "note": "Nie odczytano kwoty po zmianie oferty lub dodatków, więc nie idę dalej."}
     return None
 
 
 async def options_step(page, r: dict, info: dict) -> dict:
     """Ustawienia w Opcjach podróży: klasa i miejsce, potem dodatki (także w pociągach bez wyboru miejsca) i limit."""
+    _OFFER_BY_OPTIONS.pop(page.url, None)  # dopiero udany start pozwala przejść dalej
+    try:
+        if (await read_options(page))["offers"]:
+            await expand_offers(page)
+    except Exception:  # lista bez ukrytych pozycji też jest użyteczna
+        pass
+    chosen = {"status": "ok"}
+    if r.get("offer"):
+        current = (await read_options(page))
+        if current["offers"] or not _same_offer(current["offer"], r["offer"]):
+            try:
+                chosen = await select_offer(page, r["offer"])
+            except Exception as err:
+                chosen = {"status": "offer_failed", "error": type(err).__name__}
+    if chosen["status"] != "ok":
+        return {**chosen, "connection": info, "note": "Nie wybrałem żądanej oferty. Nie idź do Podsumowania."}
     applied = await apply_controls(page, r)
     try:
         extras = await set_extras(page, r)
@@ -377,6 +453,8 @@ async def options_step(page, r: dict, info: dict) -> dict:
     if block:
         out.pop("next_step")
         out.update(block)
+    else:
+        _OFFER_BY_OPTIONS[page.url] = {"request": {k: r.get(k) for k in STARTED_FIELDS}, "shown": options.get("offer")}
     return out
 
 
@@ -526,7 +604,21 @@ async def open_summary(page, r: dict) -> dict:
     block = options_block(opts, r)  # ostatnia kontrola przed utworzeniem wpisu
     if block:
         return {**block, "options": opts}
-    await page.get_by_role("button", name="Dalej").first.click()
+    started = _OFFER_BY_OPTIONS.get(page.url)
+    if (not started or started["request"] != {k: r.get(k) for k in STARTED_FIELDS}
+            or not _same_offer(started["shown"], opts.get("offer"))):
+        return {"status": "offer_unconfirmed", "offer_on_page": opts.get("offer"),
+                "note": "Strona nie pochodzi z udanego startu dla tego request. Powtórz koleo_start_checkout."}
+    button = page.get_by_role("button", name="Dalej").first
+    await button.click(trial=True)  # poczekaj, aż da się kliknąć, a potem sprawdź stronę jeszcze raz
+    last = await read_options(page)
+    if (last.get("offer"), last.get("total_pln")) != (opts.get("offer"), opts.get("total_pln")):
+        return {"status": "offer_unconfirmed", "offer_on_page": last.get("offer"),
+                "note": "Oferta lub kwota zmieniła się tuż przed przejściem dalej. Powtórz koleo_start_checkout."}
+    order = {"offer": opts.get("offer"), "requested": r.get("offer"), "fare": r.get("fare"), "total_pln": opts["total_pln"]}
+    _PENDING_ORDER.clear()
+    _PENDING_ORDER.update(order)  # gdyby wpis powstał, a strona nie zdążyła się potwierdzić
+    await button.click()
     try:
         await page.wait_for_url(SUMMARY_URL, timeout=25_000)
         await page.wait_for_selector("text=Do zapłaty", timeout=15_000)
@@ -538,12 +630,21 @@ async def open_summary(page, r: dict) -> dict:
     counts = {k: r.get(k) or 0 for k in EXTRAS}
     if any(counts.values()):
         _EXTRAS_BY_SUMMARY[page.url] = {"counts": counts, "total_pln": opts["total_pln"]}
+    _OFFER_BY_SUMMARY[page.url] = order
+    _PENDING_ORDER.clear()
     return {"status": "summary", "summary": await read_summary(page)}
 
 
 _CLASS_BY_SUMMARY: dict[str, int] = {}
 # Jak klasa: dodatki potwierdza krok Opcje podróży, o ile kwota w Podsumowaniu jest taka sama.
 _EXTRAS_BY_SUMMARY: dict[str, dict] = {}
+# Oferta tak samo: zna ją tylko krok Opcje podróży.
+_OFFER_BY_OPTIONS: dict[str, dict] = {}
+# Pola, które muszą być takie same przy starcie i przed Podsumowaniem (miejsca może zmienić koleo_choose_seat).
+STARTED_FIELDS = ("connection_id", "origin", "destination", "date_iso", "time_local", "passengers", "passenger_names",
+                  "fare", "class_number", "offer")
+_OFFER_BY_SUMMARY: dict[str, dict] = {}
+_PENDING_ORDER: dict = {}
 # Wagon: numer i opis w nawiasie. Przy rowerze KOLEO opisuje go „Miejsce dla podróżnego z rowerem” (układ nieznany).
 COACH_RE = re.compile(r"^(\d{1,4}) \((Wagon (?:bezprzedziałowy|przedziałowy)|Miejsce dla [^)]+)\)$")
 COACH_LAYOUT = {"Wagon bezprzedziałowy": "open_plan", "Wagon przedziałowy": "compartment"}
@@ -630,6 +731,18 @@ async def read_summary(page) -> dict:
     out["class_icon_hint"] = icon
     if known and icon and known != icon:
         out["class_conflict"] = True
+    if page.url not in _OFFER_BY_SUMMARY and _PENDING_ORDER:
+        _OFFER_BY_SUMMARY[page.url] = dict(_PENDING_ORDER)
+        _PENDING_ORDER.clear()
+    offer = _OFFER_BY_SUMMARY.get(page.url)
+    if offer:
+        out["offer_requested"] = offer.get("requested")
+        out["fare_requested"] = offer.get("fare")
+    if offer and offer["offer"]:
+        if out["total_pln"] == offer["total_pln"]:
+            out["offer"] = offer["offer"]
+        else:
+            out["offer_conflict"] = True
     extras = _EXTRAS_BY_SUMMARY.get(page.url)
     if extras:
         if out["total_pln"] == extras["total_pln"] and out.get("extras", extras["counts"]) == extras["counts"]:
@@ -662,7 +775,7 @@ async def payment_state(page) -> dict:
             "wallet_available_pln": pages.pln(avail), "selected": next((x["value"] for x in rows if x["checked"]), None)}
 
 
-async def pay_from_balance(page, dry_run: bool = False) -> dict:
+async def pay_from_balance(page, dry_run: bool = False, verify=None) -> dict:
     """Wybierz wyłącznie „Konto KOLEO” i zapłać. dry_run=True zatrzymuje się tuż przed ostatnim kliknięciem."""
     if not SUMMARY_URL.match(page.url):
         return {"status": "not_summary_page", "paid": False}
@@ -676,6 +789,8 @@ async def pay_from_balance(page, dry_run: bool = False) -> dict:
         return {"status": "method_not_selected", "paid": False, "payment": state}
     if dry_run:
         return {"status": "dry_run_ready", "paid": False, "payment": state}
+    if verify and not await verify():
+        return {"status": "changed", "paid": False, "note": "Podsumowanie zmieniło się po wyborze płatności. Nie zapłacono."}
     before = page.url
     await page.get_by_role("button", name="Zapłać za bilet").click(timeout=6_000)
     try:
@@ -790,8 +905,131 @@ async def _choose(page, combo, wanted: str) -> tuple[bool, list[str]]:
     return True, found
 
 
+FORM_JS = """() => {
+  const q = s => document.querySelector(s), t = s => (q(s)?.textContent || '').trim();
+  const field = name => { const l = [...document.querySelectorAll('main label')].find(x => x.textContent.trim() === name);
+    return l ? (document.getElementById(l.getAttribute('for'))?.value ?? '') : ''; };
+  return {first_name: field('Imię'), last_name: field('Nazwisko'), day: q('input[placeholder="Dzień"]')?.value || '',
+    month: t('.form-date__month .vs__selected'), year: q('input[placeholder="Rok"]')?.value || '',
+    is_child: t('[class*="_child_"] .vs__selected'), discount: t('.form-discount__name'),
+    cards: [...document.querySelectorAll('.discount-card__name')].map(e => e.textContent.trim())};
+}"""
+EDIT_URL = re.compile(r"^https://koleo\.pl/my/passengers/edit/\d+$")
+
+
+async def set_cards(page, wanted: list[str]) -> tuple[bool, list[str]]:
+    """Ustaw na formularzu dokładnie te karty. Zwraca (powodzenie, nazwy niejednoznaczne lub nieznane)."""
+    remove = page.locator(".discount-card__remove")
+    for _ in range(20):
+        if not await remove.count():
+            break
+        await remove.first.click(timeout=4_000)
+        await page.wait_for_timeout(300)
+    bad = []
+    for name in wanted:
+        ok, _found = await _choose(page, _combo(page, "Karty zniżkowe"), name)
+        if not ok:
+            bad.append(name)
+    shown = (await page.evaluate(FORM_JS))["cards"]
+    matched = {pick_option(shown, name)[0] for name in wanted}
+    return not bad and None not in matched and len(matched) == len(shown) == len(wanted), bad
+
+
+def _public_form(form: dict) -> dict:
+    """Bez pełnego nazwiska i dnia urodzenia."""
+    return {"name": short_name(f"{form['first_name']} {form['last_name']}"), "birth_year": form["year"],
+            "discount": form["discount"], "is_child": form["is_child"], "cards": form["cards"]}
+
+
+async def edit_passenger(session, name: str, changes: dict, submit: bool = False) -> dict:
+    """Zmiana danych zapisanego pasażera. Bez submit=True tylko wypełnia formularz i pokazuje „było → będzie”."""
+    changes = {k: v for k, v in changes.items() if v is not None}
+    if not changes:
+        raise ValueError("Nie podano żadnej zmiany.")
+    for key in ("first_name", "last_name"):
+        if key in changes and not NAME_FIELD.fullmatch(changes[key]):
+            raise ValueError("Imię i nazwisko: litery, spacje, kropka, apostrof lub myślnik, do 40 znaków.")
+    born = None
+    if "birth_date" in changes:
+        try:
+            born = date.fromisoformat(changes["birth_date"])
+        except ValueError:
+            raise ValueError("Data urodzenia w formacie RRRR-MM-DD.") from None
+        if not date(1900, 1, 1) <= born <= date.today():
+            raise ValueError("Data urodzenia spoza dozwolonego zakresu.")
+    async with session.use() as page:
+        async with _maybe_read_only(session.context, not submit, leave=page):
+            await session.open(page, BASE + "/my/passengers")
+            if not await session.on_account(page):
+                return {"status": "login_required", "saved": False}
+            await page.wait_for_selector("[class*='tile-passenger__action']", timeout=15_000)
+            lines = pages.lines_of(await page.inner_text("main"))
+            names = [lines[i] for i in range(len(lines) - 2) if lines[i + 2] == "EDYTUJ" and lines[i] != "EDYTUJ"]
+            picked, problem = match_passengers([{"idx": i, "name": n, "fare": ""} for i, n in enumerate(names)], [name])
+            if problem:
+                return {**problem, "saved": False, "available": [short_name(n) for n in names]}
+            await page.locator("[class*='tile-passenger__action']").nth(picked[0]).click(timeout=6_000)
+            await page.wait_for_url(re.compile(r"/my/(account|passengers/edit/\d+)$"), timeout=15_000)
+            url = page.url
+            if not EDIT_URL.match(url):  # właściciel: ta strona ma „Usuń konto” i hasło, więc jej nie obsługujemy
+                return {"status": "owner_not_editable", "saved": False, "url": BASE + "/my/account",
+                        "note": "Dane właściciela konta zmień samodzielnie w KOLEO."}
+            await page.wait_for_function("() => [...document.querySelectorAll('main input[type=text]')].some(i => i.value)",
+                                         timeout=15_000)
+            await page.wait_for_timeout(500)
+            before = await page.evaluate(FORM_JS)
+            shown_name = " ".join(f"{before['first_name']} {before['last_name']}".split()).casefold()
+            if shown_name != " ".join(names[picked[0]].split()).casefold():
+                return {"status": "passenger_mismatch", "saved": False,
+                        "note": "Otworzył się formularz innej osoby. Niczego nie zmieniłem."}
+            report = {}
+            for key, label in (("first_name", "Imię"), ("last_name", "Nazwisko")):
+                if key in changes:
+                    await page.get_by_label(label, exact=True).fill(changes[key])
+            if born:
+                await page.get_by_placeholder("Dzień").fill(str(born.day))
+                await page.get_by_placeholder("Rok").fill(str(born.year))
+                report["month"], _ = await _choose(page, page.locator(".form-date__month input[type=search]"), MONTH_NAMES[born.month - 1])
+            if "is_child" in changes:
+                report["child"], _ = await _choose(page, _combo(page, "Czy pasażer jest dzieckiem?"),
+                                                   "Tak" if changes["is_child"] else "Nie")
+            if "discount" in changes:
+                report["discount"], _ = await _choose(page, _combo(page, "Zniżka"), changes["discount"])
+            if "discount_cards" in changes:
+                report["cards"], _ = await set_cards(page, changes["discount_cards"])
+            after = await page.evaluate(FORM_JS)
+            # formularz musi pokazywać to, o co prosiliśmy, a nie tylko przyjąć kliknięcia
+            for key in ("first_name", "last_name"):
+                if key in changes:
+                    report[key] = after[key] == changes[key]
+            if born:
+                report["birth_date"] = (after["day"].lstrip("0"), after["month"], after["year"]) == (
+                    str(born.day), MONTH_NAMES[born.month - 1], str(born.year))
+            if "is_child" in changes:
+                report["child_shown"] = after["is_child"] == ("Tak" if changes["is_child"] else "Nie")
+            if "discount" in changes:
+                report["discount_shown"] = pick_option([after["discount"]], changes["discount"])[0] is not None
+            out = {"before": _public_form(before), "after": _public_form(after), "saved": False,
+                   "birth_date_changed": any(before[k] != after[k] for k in ("day", "month", "year"))}
+            if not all(report.values()):
+                return {**out, "status": "form_incomplete", "filled": report,
+                        "note": "Nie ustawiono wszystkich pól. Podaj dokładne nazwy z koleo_discounts."}
+            if not submit:
+                return {**out, "status": "preview"}
+            await page.get_by_role("button", name="Zachowaj zmiany").click(timeout=6_000)
+            await page.wait_for_timeout(2500)
+            await session.open(page, url)
+            await page.wait_for_function("() => [...document.querySelectorAll('main input[type=text]')].some(i => i.value)",
+                                         timeout=15_000)
+            await page.wait_for_timeout(500)
+            saved = await page.evaluate(FORM_JS)
+    ok = saved == after or {**saved, "cards": sorted(saved["cards"])} == {**after, "cards": sorted(after["cards"])}
+    return {**out, "status": "updated" if ok else "unconfirmed", "saved": ok,
+            **({} if ok else {"note": "Po zapisie formularz pokazuje coś innego. Sprawdź pasażera w KOLEO."})}
+
+
 async def add_passenger(session, first_name: str, last_name: str, birth_date: str, discount: str,
-                        is_child: bool | None = None, discount_card: str | None = None, submit: bool = False) -> dict:
+                        is_child: bool | None = None, discount_card: str | list[str] | None = None, submit: bool = False) -> dict:
     """Wypełnij formularz nowego pasażera. Bez submit=True niczego nie zapisuje (podgląd). Dane podaje użytkownik."""
     from datetime import date as _date
     for label, value in (("imię", first_name), ("nazwisko", last_name)):
@@ -804,39 +1042,41 @@ async def add_passenger(session, first_name: str, last_name: str, birth_date: st
     if not _date(1900, 1, 1) <= born <= _date.today():
         raise ValueError("Data urodzenia spoza dozwolonego zakresu.")
     async with session.use() as page:
-        await session.open(page, BASE + "/my/passengers/new")
-        if not await session.on_account(page):
-            return {"status": "login_required"}
-        await page.wait_for_selector("text=Nowy pasażer", timeout=15_000)
-        await page.wait_for_timeout(1500)
-        if "/login" in page.url:
-            return {"status": "login_required"}
-        await page.get_by_label("Imię", exact=True).fill(first_name)
-        await page.get_by_label("Nazwisko", exact=True).fill(last_name)
-        await page.get_by_placeholder("Dzień").fill(str(born.day))
-        await page.get_by_placeholder("Rok").fill(str(born.year))
-        month_ok, _ = await _choose(page, page.get_by_placeholder("Miesiąc"), MONTH_NAMES[born.month - 1])
-        child_ok = True
-        if is_child is not None:
-            child_ok, _ = await _choose(page, _combo(page, "Czy pasażer jest dzieckiem?"), "Tak" if is_child else "Nie")
-        discount_ok, discount_matches = await _choose(page, _combo(page, "Zniżka"), discount)
-        card_ok = True
-        if discount_card:
-            card_ok, _ = await _choose(page, _combo(page, "Karty zniżkowe"), discount_card)
-        ok = month_ok and child_ok and discount_ok and card_ok
-        report = {"month": month_ok, "child": child_ok, "discount": discount_ok, "card": card_ok}
-        if not ok:
-            return {"status": "form_incomplete", "filled": report, "discount_candidates": discount_matches[:8],
-                    "note": "Nie znaleziono jednoznacznie podanej ulgi lub opcji. Podaj dokładną nazwę z koleo_discounts."}
-        preview = {"name": short_name(f"{first_name} {last_name}"), "birth_year": born.year, "discount": discount,
-                   "card": discount_card, "child": is_child}
-        if not submit:
-            return {"status": "preview", "filled": report, "preview": preview, "saved": False}
-        await page.get_by_role("button", name="Dodaj pasażera").click(timeout=6_000)
-        await page.wait_for_timeout(3000)
-        await session.open(page, BASE + "/my/passengers")
-        await page.wait_for_timeout(1500)
-        people = parse_passengers(await page.inner_text("body"))
+        async with _maybe_read_only(session.context, not submit, leave=page):  # podgląd niczego nie może zapisać
+            await session.open(page, BASE + "/my/passengers/new")
+            if not await session.on_account(page):
+                return {"status": "login_required"}
+            await page.wait_for_selector("text=Nowy pasażer", timeout=15_000)
+            await page.wait_for_timeout(1500)
+            if "/login" in page.url:
+                return {"status": "login_required"}
+            await page.get_by_label("Imię", exact=True).fill(first_name)
+            await page.get_by_label("Nazwisko", exact=True).fill(last_name)
+            await page.get_by_placeholder("Dzień").fill(str(born.day))
+            await page.get_by_placeholder("Rok").fill(str(born.year))
+            month_ok, _ = await _choose(page, page.get_by_placeholder("Miesiąc"), MONTH_NAMES[born.month - 1])
+            child_ok = True
+            if is_child is not None:
+                child_ok, _ = await _choose(page, _combo(page, "Czy pasażer jest dzieckiem?"), "Tak" if is_child else "Nie")
+            discount_ok, discount_matches = await _choose(page, _combo(page, "Zniżka"), discount)
+            card_ok = True
+            cards = [discount_card] if isinstance(discount_card, str) else list(discount_card or [])
+            if cards:
+                card_ok, _ = await set_cards(page, cards)
+            ok = month_ok and child_ok and discount_ok and card_ok
+            report = {"month": month_ok, "child": child_ok, "discount": discount_ok, "card": card_ok}
+            if not ok:
+                return {"status": "form_incomplete", "filled": report, "discount_candidates": discount_matches[:8],
+                        "note": "Nie znaleziono jednoznacznie podanej ulgi lub opcji. Podaj dokładną nazwę z koleo_discounts."}
+            preview = {"name": short_name(f"{first_name} {last_name}"), "birth_year": born.year, "discount": discount,
+                       "card": discount_card, "child": is_child}
+            if not submit:
+                return {"status": "preview", "filled": report, "preview": preview, "saved": False}
+            await page.get_by_role("button", name="Dodaj pasażera").click(timeout=6_000)
+            await page.wait_for_timeout(3000)
+            await session.open(page, BASE + "/my/passengers")
+            await page.wait_for_timeout(1500)
+            people = parse_passengers(await page.inner_text("body"))
     created = any(p["name"] == short_name(f"{first_name} {last_name}") for p in people)
     return {"status": "created" if created else "unconfirmed", "saved": created, "preview": preview,
             "note": None if created else "Nie potwierdzono zapisu. Sprawdź listę pasażerów przed ponowieniem."}
@@ -859,30 +1099,47 @@ CARDS_JS = """() => {
             actions: [...el.querySelectorAll('a, button')].map(b => (b.innerText || '').replace(/\\s+/g, ' ').trim()).filter(t => %s.includes(t))};
   });
 }""" % json.dumps(TICKET_ACTIONS, ensure_ascii=False)
-TRAIN_RE = re.compile(r"^[A-Z]{1,5} \d{1,6}\b.*$")
+TRAIN_RE = re.compile(r"^(?:[A-ZĄĆĘŁŃÓŚŹŻČ]{1,5}(?:[- ][A-Z])?|specjalny) \d{1,6}\b.*$")
+
+
+def _card_legs(rest: list[str]) -> list[dict]:
+    """Odcinki z kafelka. Każdy zaczyna się od nazwy pociągu i ma własny wagon i miejsca."""
+    starts = [k for k, l in enumerate(rest) if TRAIN_RE.match(l)]
+    # Bez rozpoznanej nazwy pociągu cały kafelek jest jednym odcinkiem.
+    parts = [rest[a:b] for a, b in zip(starts, starts[1:] + [len(rest)])] if starts else [rest]
+    legs = []
+    for part in parts:
+        times = [m for l in part if (m := re.match(r"^(\d{2}:\d{2}) (.+)$", l))][:2]
+        numbers = [l for l in part if re.fullmatch(r"\d{1,4}", l)]
+        legs.append({"train": part[0] if starts else None,
+                     "times": [{"time": m[1], "station": m[2]} for m in times],
+                     "continues_to": next((part[k + 1] for k, l in enumerate(part) if l == "→" and k + 1 < len(part)), None),
+                     "coach": numbers[0] if numbers else None, "seats": numbers[1:]})
+    return legs
 
 
 def parse_ticket_card(card: dict) -> dict | None:
-    """Jeden kafelek z listy „Moje bilety”. Zwraca trasę, odjazd, pociąg, miejsca, status i dostępne akcje."""
+    """Jeden kafelek z listy „Moje bilety”. Zwraca trasę, odjazd, pociąg, miejsca, status i dostępne akcje.
+    Przy przesiadce train, coach, seats i continues_to opisują pierwszy odcinek, a wszystkie są w legs."""
     lines = pages.lines_of(card.get("text") or "")
     i = next((k for k in range(len(lines) - 2) if lines[k + 1] == "Odjazd:" and " - " in lines[k]), None)
     if i is None:
         return None
     rest = lines[i + 3:]
-    times = [m for l in rest if (m := re.match(r"^(\d{2}:\d{2}) (.+)$", l))][:2]
-    numbers = [l for l in rest if re.fullmatch(r"\d{1,4}", l)]
-    status = ("unpaid" if "Bilet nieopłacony" in rest else "returned" if "Bilet został zwrócony" in rest else "ok")
+    legs = _card_legs(rest)
+    first = legs[0]
+    times = first["times"] if len(legs) == 1 else first["times"][:1] + legs[-1]["times"][-1:]
+    status = ("unpaid" if "Bilet nieopłacony" in rest else "returned" if "Bilet został zwrócony" in rest
+              else "exchanged" if "Bilet został wymieniony" in rest else "ok")
     ticket = re.search(r"/ticket/(\d+)", card.get("ticket_href") or "")
     summary = re.search(r"/summary/(\d+)", card.get("summary_href") or "")
     route = lines[i].split(" - ")
     date_iso, hhmm = parse_departure(lines[i + 2])
     return {"ticket_id": ticket[1] if ticket else None, "summary_id": summary[1] if summary else None,
             "route": lines[i], "origin": route[0], "destination": route[-1], "departure_text": lines[i + 2],
-            "date_iso": date_iso, "departure": hhmm or (times[0][1] if times else None),
-            "train": next((l for l in rest if TRAIN_RE.match(l)), None),
-            "times": [{"time": m[1], "station": m[2]} for m in times],
-            "continues_to": next((rest[k + 1] for k, l in enumerate(rest) if l == "→" and k + 1 < len(rest)), None),
-            "coach": numbers[0] if numbers else None, "seats": numbers[1:], "status": status,
+            "date_iso": date_iso, "departure": hhmm or (times[0]["time"] if times else None),
+            "train": first["train"], "times": times, "continues_to": first["continues_to"],
+            "coach": first["coach"], "seats": first["seats"], "legs": legs, "status": status,
             "actions": card.get("actions", [])}
 
 
@@ -899,7 +1156,7 @@ async def read_only(context):
     async def guard(route):
         req = route.request
         if req.method in ("GET", "HEAD", "OPTIONS"):
-            await route.continue_()
+            await route.fallback()  # dalej do sieci (lub wcześniejszej obsługi, np. w testach)
         else:
             if "/g/collect" not in req.url and "fine-allowlist" not in req.url:
                 blocked.append(f"{req.method} {req.url.split('?')[0][-60:]}")
@@ -930,23 +1187,45 @@ async def list_tickets(session, archive: bool = False, limit: int = 30) -> dict:
     return {"status": "read", "archive": archive, "count": len(tickets), "tickets": tickets[:limit]}
 
 
+def _find(flat: str, pattern: str) -> str | None:
+    m = re.search(pattern, flat)
+    return m[1] if m else None
+
+
+def _ticket_leg(flat: str) -> dict:
+    """Pola jednego biletu (odcinka) ze strony szczegółów."""
+    price = _find(flat, r"Opłata za przejazd: ([\d.,]+) zł")
+    klass = _find(flat, r"Klasa ([12])")
+    return {"valid_from": _find(flat, r"Ważny od (\d{2}:\d{2} \d{2}\.\d{2}\.\d{4})"),
+            "valid_to": _find(flat, r"do (\d{2}:\d{2} \d{2}\.\d{2}\.\d{4})"),
+            "carrier": _find(flat, r"Przewoźnik ([^\n]+)"), "class": int(klass) if klass else None,
+            "distance_km": _find(flat, r"(\d{1,4}) km"), "offer": _find(flat, r"\n([^\n]*×[^\n]*\[\d+\])"),
+            "price_pln": price.replace(",", ".") if price else None, "train": _find(flat, r"Pociąg: ([^\n]+)"),
+            "coach": _find(flat, r"Wagon: (\d{1,4})"), "coach_type": _find(flat, r"Wagon: \d{1,4} ([^\n]+)"),
+            "seats": _find(flat, r"miejsce do siedzenia: ([^\n]+)") or _find(flat, r"miejsca do siedzenia: ([^\n]+)")}
+
+
 def parse_ticket_page(text: str) -> dict:
-    """Szczegóły biletu BEZ kodów biletu, kodu awaryjnego, numeru referencyjnego i danych osoby."""
+    """Szczegóły biletu BEZ kodów biletu, kodu awaryjnego, numeru referencyjnego i danych osoby.
+    Przy przesiadce każdy odcinek ma na stronie własny blok „Ważny od”: price_pln i distance_km są wtedy sumą,
+    valid_to pochodzi z ostatniego odcinka, a pociąg i miejsca wszystkich odcinków są w legs."""
     lines = pages.lines_of(text)
     flat = "\n".join(lines)
-
-    def find(pattern, group=1):
-        m = re.search(pattern, flat)
-        return m[group] if m else None
-    price = find(r"Opłata za przejazd: ([\d.,]+) zł")
-    return {"valid_from": find(r"Ważny od (\d{2}:\d{2} \d{2}\.\d{2}\.\d{4})"), "valid_to": find(r"do (\d{2}:\d{2} \d{2}\.\d{2}\.\d{4})"),
-            "issued": find(r"Wystawiono dnia: (\d{2}:\d{2} \d{2}\.\d{2}\.\d{4})"), "carrier": find(r"Przewoźnik ([^\n]+)"),
-            "class": int(find(r"Klasa ([12])")) if find(r"Klasa ([12])") else None, "distance_km": find(r"(\d{1,4}) km"),
-            "offer": find(r"\n([^\n]*×[^\n]*\[\d+\])"), "price_pln": price.replace(",", ".") if price else None,
-            "train": find(r"Pociąg: ([^\n]+)"), "coach": find(r"Wagon: (\d{1,4})"), "coach_type": find(r"Wagon: \d{1,4} ([^\n]+)"),
-            "seats": find(r"miejsce do siedzenia: ([^\n]+)") or find(r"miejsca do siedzenia: ([^\n]+)"),
-            "stops": [{"time": lines[k], "station": lines[k + 1]} for k in range(len(lines) - 1)
-                      if re.fullmatch(r"\d{2}:\d{2}", lines[k]) and lines[k + 1].isupper()][:2]}
+    starts = [m.start() for m in re.finditer(r"^Ważny od ", flat, re.M)]
+    legs = [_ticket_leg("\n" + flat[a:b]) for a, b in zip(starts, starts[1:] + [len(flat)])] or [_ticket_leg(flat)]
+    out = dict(legs[0])
+    if len(legs) > 1:
+        def total(key):
+            values = [leg[key] for leg in legs]
+            return str(sum(Decimal(v) for v in values)) if all(values) else None
+        out.update(valid_to=legs[-1]["valid_to"], price_pln=total("price_pln"), distance_km=total("distance_km"))
+    def pairs(rows):
+        return [{"time": rows[k], "station": rows[k + 1]} for k in range(len(rows) - 1)
+                if re.fullmatch(r"\d{2}:\d{2}", rows[k]) and rows[k + 1].isupper()]
+    head = next((k for k, l in enumerate(lines) if l.startswith("Ważny od ")), len(lines))
+    stops = pairs(lines[:head]) or pairs(lines)  # „Twój plan podróży” nad pierwszym biletem
+    return {**out, "issued": _find(flat, r"Wystawiono dnia: (\d{2}:\d{2} \d{2}\.\d{2}\.\d{4})"),
+            "stops": stops if len(stops) <= 2 else [stops[0], stops[-1]], "legs": legs}
 
 
 def _ticket_id(ticket_id: str) -> str:
@@ -968,8 +1247,112 @@ async def ticket_details(session, ticket_id: str) -> dict:
             "note": "Kodów biletu, kodu awaryjnego i danych osoby nie zwracam. Bilet pokażesz w KOLEO lub aplikacji."}
 
 
+CODE_SELECTOR = ".qr-code img"
+PNG_PREFIX = "data:image/png;base64,"
+# Najbliższy przodek kodu, który ma i ważność, i pociąg: sam bilet, bez nagłówka i stopki strony. Otoczki o zerowej
+# wysokości (KOLEO układa bilet opływająco) pomijamy.
+TICKET_BLOCK = 'xpath=ancestor::*[contains(., "Ważny od") and contains(., "Pociąg:")]'
+MIN_TICKET_HEIGHT = 200  # nie mniej niż sam kod
+
+
+async def collect_codes(page, view: str) -> list[bytes]:
+    """Kody z otwartej strony biletu, po jednym na odcinek. view="code": oryginalne PNG ze strony,
+    view="ticket": zrzut całego bloku biletu (kod, dane przejazdu i osoby)."""
+    images = page.locator(CODE_SELECTOR)
+    out = []
+    for i in range(await images.count()):
+        if not await images.nth(i).is_visible():
+            continue
+        src = await images.nth(i).get_attribute("src") or ""
+        if not src.startswith(PNG_PREFIX):
+            return []
+        if view == "code":
+            out.append(base64.b64decode(src[len(PNG_PREFIX):]))
+            continue
+        blocks = images.nth(i).locator(TICKET_BLOCK)  # od korzenia strony do kodu
+        for k in reversed(range(await blocks.count())):
+            if await blocks.nth(k).locator(CODE_SELECTOR).count() != 1:
+                return []  # dalej w górę są już dwa bilety naraz
+            box = await blocks.nth(k).bounding_box()
+            if box and box["height"] >= MIN_TICKET_HEIGHT:
+                out.append(await blocks.nth(k).screenshot(type="png"))
+                break
+        else:
+            return []
+    return out
+
+
+async def print_pdf(page, ticket_id: str) -> bytes | None:
+    """Oficjalny PDF spod „Wydrukuj” przy tym konkretnym bilecie (strona „Moje bilety” musi być otwarta)."""
+    button = page.locator(_card_xpath(ticket_id, "Wydrukuj")).first
+    if not await button.count():
+        return None
+    async with page.expect_response(lambda r: "orders/mobile/" in r.url, timeout=20_000) as info:
+        await button.click(timeout=6_000)
+    response = await info.value
+    data = await response.body() if response.status == 200 else b""
+    return data if data.startswith(b"%PDF") else None
+
+
+async def ticket_pdf(session, ticket_id: str) -> dict:
+    tid = _ticket_id(ticket_id)
+    async with session.use() as page:
+        async with read_only(session.context):
+            for archive in (False, True):
+                tickets = await _orders(session, page, archive)
+                if card_of(tickets, tid):
+                    data = await print_pdf(page, tid)
+                    break
+            else:
+                data = None
+    if not data:
+        return {"status": "no_pdf", "ticket_id": tid,
+                "note": "Przy tym bilecie nie udało się pobrać PDF. Użyj view=\"ticket\" albo aplikacji KOLEO."}
+    return {"status": "read", "ticket_id": tid, "view": "pdf", "images": [data]}
+
+
+async def ticket_codes(session, ticket_id: str, view: str) -> dict:
+    """Kod lub cały bilet. Osobna karta w większej skali, więc rozpoczęty zakup w głównej zostaje bez zmian."""
+    tid = _ticket_id(ticket_id)
+    async with session.use():
+        context = await session.side_context(device_scale_factor=2)
+        try:
+            async with read_only(context):
+                page = await context.new_page()
+                await session.open(page, f"{BASE}/ticket/{tid}")
+                if not await session.on_account(page):
+                    return {"status": "login_required", "next_step": "Sesja wygasła. Wywołaj koleo_login(start)."}
+                wrong = {"status": "wrong_ticket", "ticket_id": tid,
+                         "note": "KOLEO otworzyło inną stronę niż ten bilet, więc niczego nie pokazuję."}
+                try:
+                    await page.wait_for_selector(CODE_SELECTOR, timeout=15_000)
+                    # przy przesiadce kody doładowują się po kolei: czekamy na tyle kodów, ile biletów na stronie
+                    await page.wait_for_function(
+                        "s => document.querySelectorAll(s).length >= (document.body.innerText.match(/Ważny od /g) || []).length",
+                        arg=CODE_SELECTOR, timeout=10_000)
+                    await page.wait_for_timeout(700)  # logo
+                except Exception:
+                    pass
+                if not re.search(rf"/ticket/{tid}(?:$|[?#])", page.url):
+                    return wrong
+                images = await collect_codes(page, view)
+                legs = parse_ticket_page(await page.inner_text("body"))["legs"]
+        finally:
+            await context.close()
+    if not images:
+        return {"status": "no_code", "ticket_id": tid,
+                "note": "Na stronie biletu nie ma kodu. Pokaż bilet w aplikacji lub na koleo.pl."}
+    out = {"status": "read", "ticket_id": tid, "view": view, "images": images}
+    if len(images) == len(legs):
+        out["codes"] = [{k: leg[k] for k in ("train", "coach", "seats", "valid_from", "valid_to")} for leg in legs]
+    else:
+        out["warning"] = "Liczba kodów różni się od liczby odcinków, więc nie przypisuję ich do pociągów."
+    return out
+
+
 def _card_xpath(tid: str, action: str) -> str:
     return (f'xpath=//a[@href="/ticket/{tid}"]/ancestor::*[.//button[normalize-space()="{action}"]][1]'
+            f'[not(.//a[starts-with(@href, "/ticket/") and @href != "/ticket/{tid}"])]'  # tylko kafelek tego biletu
             f'//button[normalize-space()="{action}"]')
 
 
@@ -1059,10 +1442,14 @@ async def _cancel_modal(page) -> None:
 
 
 @asynccontextmanager
-async def _maybe_read_only(context, enabled: bool):
+async def _maybe_read_only(context, enabled: bool, leave=None):
     if enabled:
         async with read_only(context) as blocked:
-            yield blocked
+            try:
+                yield blocked
+            finally:
+                if leave:  # wypełniony formularz nie może przeżyć blokady zapisu
+                    await leave.goto("about:blank")
     else:
         yield []
 
@@ -1080,7 +1467,7 @@ async def refund_snapshot(session, ticket_id: str) -> dict:
     async with session.use() as page:
         async with read_only(session.context):
             card = card_of(await _orders(session, page, False), tid)
-    preview["ticket"] = {k: card[k] for k in ("route", "departure_text", "train", "coach", "seats")} if card else None
+    preview["ticket"] = {k: card[k] for k in ("route", "departure_text", "train", "coach", "seats", "legs")} if card else None
     return preview
 
 
