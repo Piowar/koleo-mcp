@@ -3,6 +3,8 @@ import contextlib
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import os, tempfile as _tmp
+os.environ["KOLEJ_PREFERENCES"] = os.path.join(_tmp.mkdtemp(), "preferences.json")  # testy nie czytają profilu użytkownika
 import flow
 import pages
 

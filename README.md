@@ -69,6 +69,22 @@ tylko podgląd. Edycja nie obejmuje właściciela konta, a usuwania pasażerów 
 Pola `bikes`, `dogs`, `luggage` (domyślnie 0, najwyżej po jednym na pasażera). `luggage` to tylko **bagaż
 ponadwymiarowy**. Dopłata musi się mieścić w `max_total_pln`. Licznik w KOLEO nie gwarantuje wolnego miejsca na rower.
 
+## Preferencje
+
+`set_preferences` zapisuje domyślne wartości, których używa zakup i pokazywanie biletu, gdy ich nie podasz. To, co
+podasz w poleceniu, ma pierwszeństwo. Rozpoczęty zakup trzyma wartości z chwili startu.
+
+| Pole | Znaczenie |
+|---|---|
+| `fare` | `normal`, `student`, `pupil` albo `any` |
+| `passenger_names` | domyślni pasażerowie (imiona z `koleo_passengers`); pusta lista usuwa |
+| `class_number` | klasa 1 albo 2 |
+| `seat_mode` | `map` albo `preference` (nie działa, gdy podajesz konkretne miejsca) |
+| `seat_side`, `coach_layout`, `coach_position` | położenie miejsca, rodzaj i położenie wagonu |
+| `bikes`, `dogs`, `luggage` | **płatne** dodatki, najwyżej po jednym na osobę |
+| `ticket_view` | `ticket` albo `code` dla `koleo_show_ticket` (PDF tylko na życzenie) |
+| `pay_from_balance` | zgoda na płatność z Konta KOLEO (domyślnie wyłączona) |
+
 ## Zabezpieczenia
 
 * Płatność jest domyślnie **wyłączona** (`set_preferences(pay_from_balance=true)`) i możliwa tylko z Konta KOLEO.
@@ -115,4 +131,8 @@ Testy używają przeglądarki bez okna i nie łączą się z KOLEO. Dane w testa
 * Przesiadki: pociąg o oznaczeniu innym niż „litery + numer” (np. S1 12345) może zostać pominięty w `legs`.
 * `koleo_open_summary`: tuż przed przejściem dalej ponownie sprawdzane są tylko oferta i kwota, a limit `max_total_pln`
   można zmienić po starcie.
-
+* `passenger_names` (także domyślne z preferencji) dopasowują się w zakupie po początku imienia, więc „Jan” może
+  zaznaczyć „Janina”. Sprawdź pasażera w KOLEO przed płatnością.
+* `koleo_choose_seat(mode="auto")` bez `request` bierze aktualne preferencje i jedną osobę, a nie wartości rozpoczętego
+  zakupu. Przekazuj `request`.
+* Jeśli w `passenger_names` podasz imię z nazwiskiem, `koleo_check_summary` i odczyt Podsumowania zwrócą je w całości.

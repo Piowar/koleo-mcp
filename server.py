@@ -16,7 +16,7 @@ from uuid import UUID
 
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import flow
 import pages
@@ -363,12 +363,31 @@ LAYOUT_PL = {"any":"Obojętne","compartment":"Wagon przedziałowy","open_plan":"
 SPECIAL_COACH = ("quiet", "table", "family", "disabled", "wheelchair")  # rodzaje, których Podsumowanie nie pokazuje wprost
 Position = Literal["front", "middle", "rear", "any"]
 
+NAME_RE = re.compile(r"[\w .'’-]{1,60}")
+
+
 class Preferences(BaseModel):
     pay_from_balance: bool = False
     fare: Fare = "normal"
     seat_side: Side = "any"
     coach_layout: Coach = "any"
     coach_position: Position = "any"
+    # Domyślne wartości dla zakupu i biletu; request i argumenty narzędzia zawsze mają pierwszeństwo.
+    passenger_names: list[str] | None = Field(default=None,min_length=1,max_length=6)
+    class_number: Literal[1,2] = 2
+    seat_mode: Literal["map","preference"] = "map"
+    bikes: int = Field(default=0,ge=0,le=6)
+    dogs: int = Field(default=0,ge=0,le=6)
+    luggage: int = Field(default=0,ge=0,le=6)
+    ticket_view: Literal["ticket","code"] = "ticket"  # pdf otwiera listę biletów i gubi trwający zakup
+
+    @field_validator("passenger_names")
+    @classmethod
+    def _names(cls, value):
+        value = [n.strip() for n in value] if value else value
+        if value and any(not n or not NAME_RE.fullmatch(n) for n in value):
+            raise ValueError("Imiona pasażerów: litery, spacje, kropka, apostrof lub myślnik.")
+        return value
 
 def prefs_path() -> Path:
     return Path(os.environ.get("KOLEJ_PREFERENCES", "~/.config/kolej-mcp/preferences.json")).expanduser()
@@ -387,11 +406,21 @@ def get_preferences() -> dict[str, Any]:
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def set_preferences(fare: Fare | None = None, seat_side: Side | None = None,
                     coach_layout: Coach | None = None, coach_position: Position | None = None,
-                    pay_from_balance: bool | None = None, reset: bool = False) -> dict[str, Any]:
+                    pay_from_balance: bool | None = None, reset: bool = False,
+                    passenger_names: list[str] | None = None, class_number: Literal[1,2] | None = None,
+                    seat_mode: Literal["map","preference"] | None = None, bikes: int | None = None,
+                    dogs: int | None = None, luggage: int | None = None,
+                    ticket_view: Literal["ticket","code"] | None = None) -> dict[str, Any]:
     """Zapisz domyślne preferencje tylko na wyraźne polecenie użytkownika. Jednorazowe wyjątki nie zmieniają profilu.
-    pay_from_balance=true zezwala na płatność z Konta KOLEO (koleo_pay_from_balance) i wymaga wyraźnej prośby użytkownika."""
+    pay_from_balance=true zezwala na płatność z Konta KOLEO (koleo_pay_from_balance) i wymaga wyraźnej prośby użytkownika.
+    passenger_names (imiona z koleo_passengers; pusta lista usuwa), class_number, seat_mode, bikes, dogs, luggage
+    (płatne dodatki!) i ticket_view to domyślne wartości, gdy zakup lub koleo_show_ticket ich nie podaje."""
     updates = {k:v for k,v in {"fare":fare,"seat_side":seat_side,"coach_layout":coach_layout,
-               "coach_position":coach_position,"pay_from_balance":pay_from_balance}.items() if v is not None}
+               "coach_position":coach_position,"pay_from_balance":pay_from_balance,"class_number":class_number,
+               "seat_mode":seat_mode,"bikes":bikes,"dogs":dogs,"luggage":luggage,
+               "ticket_view":ticket_view}.items() if v is not None}
+    if passenger_names is not None:
+        updates["passenger_names"] = passenger_names or None
     p = Preferences.model_validate({**(Preferences() if reset else profile()).model_dump(),**updates})
     write_local(prefs_path(), p.model_dump())
     return p.model_dump()
@@ -515,24 +544,46 @@ class Purchase(BaseModel):
     seats: list[SeatRef] | None = Field(default=None,min_length=1,max_length=6)
     offer: str | None = Field(default=None,min_length=1,max_length=200,
         description="Dokładna nazwa oferty z options.offers[].name. Puste: oferta domyślna KOLEO.")
+    @field_validator("seats", mode="before")
+    @classmethod
+    def _no_seats(cls, value):
+        return None if value == [] else value
     bikes: int = Field(default=0,ge=0,le=6,strict=True,description="Liczba rowerów (płatne). Najwyżej tyle, ilu pasażerów.")
     dogs: int = Field(default=0,ge=0,le=6,strict=True,description="Liczba psów (płatne). Najwyżej tyle, ilu pasażerów.")
     luggage: int = Field(default=0,ge=0,le=6,strict=True,description="Sztuki bagażu PONADWYMIAROWEGO (płatne). "
                          "Nie ustawiaj dla zwykłej walizki ani plecaka. Najwyżej tyle, ilu pasażerów.")
 
 
-def checkout_plan(request: Purchase) -> tuple[dict,dict]:
+# Preferencje z chwili startu zakupu: późniejsza zmiana profilu nie może zmienić warunków tego zamówienia.
+STARTED_PREFS: dict[str, Preferences] = {}
+
+
+def remember_prefs(connection_id: str) -> None:
+    STARTED_PREFS[connection_id] = profile()
+
+
+def checkout_plan(request: Purchase, prefs: Preferences | None=None) -> tuple[dict,dict]:
     r = Purchase.model_validate(request)
     koleo_link(r.origin,r.destination,r.date_iso,r.time_local)
-    names = r.passenger_names or []
-    if any(not re.fullmatch(r"[\w .'’-]{1,60}",n) for n in names):
+    prefs = prefs or STARTED_PREFS.get(r.connection_id) or profile()
+    given = r.model_fields_set  # pominięte pola biorą wartość z preferencji
+    preferred = prefs.passenger_names or []
+    if "passenger_names" not in given and preferred and ("passengers" not in given or r.passengers==len(preferred)):
+        names = list(preferred)
+    else:
+        names = r.passenger_names or []
+    if any(not NAME_RE.fullmatch(n) for n in names):
         raise ValueError("Imiona pasażerów: litery, spacje, kropka, apostrof lub myślnik.")
     passengers = r.passengers
     if names:
-        if passengers==1 and len(names)>1:
+        if "passengers" not in given and len(names)>1:
             passengers = len(names)
         if len(names)!=passengers:
             raise ValueError("Liczba imion pasażerów musi być równa liczbie pasażerów.")
+    extras = {k: getattr(r,k) if k in given else min(getattr(prefs,k),passengers) for k in ("bikes","dogs","luggage")}
+    r = r.model_copy(update={**extras, "passenger_names": names or None,
+        "class_number": r.class_number if "class_number" in given else prefs.class_number,
+        "seat_mode": prefs.seat_mode if "seat_mode" not in given and not (r.seats or r.coach) else r.seat_mode})
     if max(r.bikes,r.dogs,r.luggage)>passengers:
         raise ValueError("Rowerów, psów i sztuk bagażu może być najwyżej tyle, ilu pasażerów (limit KOLEO).")
     if bool(r.coach)!=bool(r.seat):
@@ -551,12 +602,11 @@ def checkout_plan(request: Purchase) -> tuple[dict,dict]:
             raise ValueError("Miejsce sąsiadujące: jedno miejsce wskazane, a resztę grupy (min. 2 osoby) dobiera KOLEO.")
     elif seats and len(seats)!=passengers:
         raise ValueError("Liczba wskazanych miejsc musi być równa liczbie pasażerów.")
-    data = prepare_checkout(r.connection_id,passengers,r.max_total_pln,r.fare)
-    prefs = profile()
+    data = prepare_checkout(r.connection_id,passengers,r.max_total_pln,r.fare or prefs.fare)
     resolved = r.model_dump()
     resolved.update(fare=data["fare_requested"],seat_side=r.seat_side or prefs.seat_side,passengers=passengers,
                     coach_layout=r.coach_layout or prefs.coach_layout,max_total_pln=data["max_total_pln"],
-                    seats=seats,coach=seats[0]["coach"] if seats else None,seat=seats[0]["seat"] if seats else None)
+                    seats=seats or None,coach=seats[0]["coach"] if seats else None,seat=seats[0]["seat"] if seats else None)
     return data,resolved
 
 
@@ -644,13 +694,15 @@ def save_ticket_images(folder: Path, ticket_id: str, view: str, images: list[byt
 
 
 @mcp.tool(annotations=BROWSER_READ, structured_output=False)
-async def koleo_show_ticket(ticket_id: str, view: Literal["ticket","code","pdf"]="ticket") -> list[Any]:
+async def koleo_show_ticket(ticket_id: str, view: Literal["ticket","code","pdf"] | None=None) -> list[Any]:
     """Pokaż bilet do kontroli: cały bilet (view="ticket", zawiera dane osoby i kod awaryjny) albo sam kod (view="code"),
     albo oficjalny PDF spod „Wydrukuj” (view="pdf", zwraca tylko ścieżkę pliku).
     Przy przesiadce zwraca osobny obraz dla każdego pociągu. Zwraca obrazy i ścieżki plików PNG: pokaż te pliki
-    użytkownikowi. Używaj tylko na jego wyraźną prośbę, kodów nie przepisuj i nikomu nie wysyłaj. Tylko odczyt."""
+    użytkownikowi. Używaj tylko na jego wyraźną prośbę, kodów nie przepisuj i nikomu nie wysyłaj. Tylko odczyt.
+    Bez view używany jest ticket_view z preferencji."""
     if not STATE_FILE.is_file():
         return [{"status":"login_required","next_step":"Wywołaj koleo_login(start)."}]
+    view = view or profile().ticket_view
     out = await (flow.ticket_pdf(SESSION,ticket_id) if view=="pdf" else flow.ticket_codes(SESSION,ticket_id,view))
     images = out.pop("images",None)
     if not images:
@@ -744,11 +796,14 @@ async def koleo_start_checkout(request: Purchase) -> dict[str, Any]:
     potwierdza, że w pociągu jest wolne miejsce na rower. Nie tworzy nieopłaconego zamówienia (to robi dopiero koleo_open_summary) i nie płaci.
     offer wybiera inną ofertę niż domyślna (np. okresową w Polregio): pokaż użytkownikowi options.offers z cenami
     i ważnością. Oferty z powrotem (TAM/POWRÓT) serwer nie obsługuje. Użyj connection_id z koleo_search."""
-    data,r = checkout_plan(request)
+    current = profile()  # nowy start czyta aktualny profil; zapamiętujemy go dopiero po udanym starcie
+    data,r = checkout_plan(request,current)
     if not STATE_FILE.is_file():
         return {**data,"status":"login_required","next_step":"Wywołaj koleo_login(start), zaloguj się i ponów."}
     async with SESSION.use() as page:
         state = await flow.start(SESSION,page,r)
+    if state.get("status")=="options":
+        STARTED_PREFS[r["connection_id"]] = current
     return {**data,"request":r,**state,"paid":False}
 
 
@@ -830,6 +885,9 @@ def compare_summary(r: dict, data: dict, observed_class: int | None=None) -> dic
         missing.append("extras")
     if data.get("fare_requested") not in (None, "any") and r.get("fare") != data["fare_requested"]:
         diffs.append("fare")
+    if "names_requested" in data and (sorted(n.casefold() for n in data["names_requested"] or [])
+                                      !=sorted(n.casefold() for n in r.get("passenger_names") or [])):
+        diffs.append("passengers")
     chosen = data.get("offer_requested")  # zamówienie powstało z wybraną ofertą: request nie może jej pominąć
     if data.get("offer_conflict") or (chosen and not flow._same_offer(chosen,r.get("offer"))):
         diffs.append("offer")
@@ -868,8 +926,8 @@ def choose_plan(mode: str, seats: list[Seat] | None=None, request: Purchase | No
                 coach_order_from_front: list[str] | None=None, order_status: str="unknown",
                 required: list[str] | None=None, prefer: list[str] | None=None) -> dict[str,Any]:
     """Czysta logika doboru miejsca z danych mapy (bez przeglądarki)."""
-    p = profile()
     plan = checkout_plan(request)[1] if request is not None else None
+    p = (STARTED_PREFS.get(plan["connection_id"]) if plan else None) or profile()
     side = seat_side or (plan["seat_side"] if plan else p.seat_side)
     layout = coach_layout or (plan["coach_layout"] if plan else p.coach_layout)
     position = coach_position or p.coach_position
@@ -1042,7 +1100,7 @@ async def koleo_pay_from_balance(token: str, confirm_total_pln: str) -> dict[str
         raise ValueError("Potwierdzona kwota różni się od podglądu. Przerwano bez płatności.")
     async with SESSION.use() as page:
         watched = ("origin","destination","date_iso","time_local","class_number",
-                   "total_pln","seats","extras","extras_source","class_conflict","fare","passengers","offer","offer_requested","offer_conflict","fare_requested")
+                   "total_pln","seats","extras","extras_source","class_conflict","fare","passengers","offer","offer_requested","offer_conflict","fare_requested","names_requested")
         async def unchanged() -> bool:
             fresh = await flow.read_summary(page)
             return not (page.url!=pending["url"] or fresh.get("extras_conflict")

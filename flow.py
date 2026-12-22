@@ -615,7 +615,8 @@ async def open_summary(page, r: dict) -> dict:
     if (last.get("offer"), last.get("total_pln")) != (opts.get("offer"), opts.get("total_pln")):
         return {"status": "offer_unconfirmed", "offer_on_page": last.get("offer"),
                 "note": "Oferta lub kwota zmieniła się tuż przed przejściem dalej. Powtórz koleo_start_checkout."}
-    order = {"offer": opts.get("offer"), "requested": r.get("offer"), "fare": r.get("fare"), "total_pln": opts["total_pln"]}
+    order = {"offer": opts.get("offer"), "requested": r.get("offer"), "fare": r.get("fare"), "total_pln": opts["total_pln"],
+             "names": r.get("passenger_names")}
     _PENDING_ORDER.clear()
     _PENDING_ORDER.update(order)  # gdyby wpis powstał, a strona nie zdążyła się potwierdzić
     await button.click()
@@ -738,6 +739,7 @@ async def read_summary(page) -> dict:
     if offer:
         out["offer_requested"] = offer.get("requested")
         out["fare_requested"] = offer.get("fare")
+        out["names_requested"] = offer.get("names")
     if offer and offer["offer"]:
         if out["total_pln"] == offer["total_pln"]:
             out["offer"] = offer["offer"]

@@ -2,6 +2,8 @@
 import unittest
 from unittest.mock import patch
 
+import os, tempfile as _tmp
+os.environ["KOLEJ_PREFERENCES"] = os.path.join(_tmp.mkdtemp(), "preferences.json")  # testy nie czytają profilu użytkownika
 import server
 from test_server import REQUEST
 

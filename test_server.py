@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, patch
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+import os, tempfile as _tmp
+os.environ["KOLEJ_PREFERENCES"] = os.path.join(_tmp.mkdtemp(), "preferences.json")  # testy nie czytają profilu użytkownika
 import server
 
 CID = "11111111-2222-5333-9444-555555555555"
@@ -430,6 +432,123 @@ class Preferences(unittest.TestCase):
             r = server.wagon_note("save", "IC 12345 · 14.05 · Poznań–Wrocław", "9", ["9", "6", "2"], "verified")
             self.assertEqual(r["saved"]["position"], "front")
             self.assertFalse(server.wagon_note()["saved"]["reservation_verified"])
+
+
+class PreferenceDefaults(unittest.TestCase):
+    def plan(self, prefs, **request):
+        with patch.object(server, "profile", return_value=server.Preferences(**prefs)):
+            base = {k: v for k, v in REQUEST.items() if k not in server.Preferences.model_fields and k != "passengers"}
+            return server.checkout_plan({**base, **request})[1]
+
+    PREFS = dict(passenger_names=["Ala", "Ola"], class_number=1, seat_mode="preference", bikes=2, dogs=1, ticket_view="code")
+
+    def test_omitted_fields_come_from_preferences(self):
+        r = self.plan(self.PREFS)
+        self.assertEqual((r["passenger_names"], r["passengers"], r["class_number"], r["seat_mode"], r["bikes"], r["dogs"], r["luggage"]),
+                         (["Ala", "Ola"], 2, 1, "preference", 2, 1, 0))
+
+    def test_explicit_request_wins(self):
+        r = self.plan(self.PREFS, passenger_names=["Ela"], class_number=2, seat_mode="map", bikes=0, dogs=0)
+        self.assertEqual((r["passenger_names"], r["passengers"], r["class_number"], r["seat_mode"], r["bikes"], r["dogs"]),
+                         (["Ela"], 1, 2, "map", 0, 0))
+
+    def test_defaults_never_break_a_request(self):
+        r = self.plan(self.PREFS, passengers=1)  # inna liczba osób niż w preferencjach
+        self.assertEqual((r["passenger_names"], r["passengers"], r["bikes"]), (None, 1, 1))
+        r = self.plan(self.PREFS, seats=[{"coach": "7", "seat": "52"}, {"coach": "7", "seat": "53"}])
+        self.assertEqual(r["seat_mode"], "map")
+
+    def test_set_clear_and_validate(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(server, "prefs_path", return_value=Path(td) / "preferences.json"):
+            got = server.set_preferences(passenger_names=["Ala"], class_number=1, seat_mode="preference", bikes=1,
+                                         dogs=0, luggage=1, ticket_view="code")
+            self.assertEqual((got["passenger_names"], got["class_number"], got["bikes"], got["ticket_view"]), (["Ala"], 1, 1, "code"))
+            self.assertIsNone(server.set_preferences(passenger_names=[])["passenger_names"])
+            for bad in ({"passenger_names": ["<x>"]}, {"bikes": 7}, {"seat_mode": "specific"}):
+                with self.assertRaises(ValueError):
+                    server.set_preferences(**bad)
+
+
+class PreferredTicketView(unittest.IsolatedAsyncioTestCase):
+    async def test_view_comes_from_preferences_unless_given(self):
+        seen = AsyncMock(return_value={"status": "no_code"})
+        with patch.object(server, "profile", return_value=server.Preferences(ticket_view="code")), \
+             patch.object(server.flow, "ticket_codes", seen), patch.object(server, "STATE_FILE", Path(__file__)):
+            await server.koleo_show_ticket("5")
+            await server.koleo_show_ticket("5", "ticket")
+        self.assertEqual([c.args[2] for c in seen.call_args_list], ["code", "ticket"])
+
+
+class PreferenceReview(unittest.TestCase):
+    base = {k: v for k, v in REQUEST.items() if k not in server.Preferences.model_fields and k != "passengers"}
+
+    def plan(self, prefs, **request):
+        with patch.object(server, "profile", return_value=server.Preferences(**prefs)):
+            return server.checkout_plan({**self.base, **request})[1]
+
+    def test_started_purchase_keeps_its_defaults(self):
+        server.STARTED_PREFS.clear()
+        with patch.object(server, "profile", return_value=server.Preferences(seat_mode="preference", passenger_names=["Ala"])):
+            server.remember_prefs(self.base["connection_id"])
+        later = self.plan(dict(passenger_names=["Ola"]))
+        server.STARTED_PREFS.clear()
+        self.assertEqual((later["seat_mode"], later["passenger_names"]), ("preference", ["Ala"]))
+
+    def test_other_passengers_than_ordered_are_a_difference(self):
+        r = self.plan({}, passenger_names=["Ola"])
+        data = {**SUMMARY, "names_requested": ["Ala"]}
+        self.assertIn("passengers", server.compare_summary(r, data)["differences"])
+
+    def test_explicit_values_are_not_replaced(self):
+        prefs = dict(passenger_names=["Ala", "Ola"])
+        self.assertIsNone(self.plan(prefs, passenger_names=None)["passenger_names"])
+        with self.assertRaises(ValueError):
+            self.plan({}, passengers=1, passenger_names=["Ala", "Ola"])
+
+    def test_returned_plan_can_be_sent_back(self):
+        first = self.plan({})
+        self.assertIsNone(first["seats"] or None)
+        server.checkout_plan(first)
+
+
+class PreferenceReviewTwo(unittest.IsolatedAsyncioTestCase):
+    base = PreferenceReview.base
+
+    def test_order_without_names_does_not_match_named_request(self):
+        with patch.object(server, "profile", return_value=server.Preferences()):
+            r = server.checkout_plan({**self.base, "passenger_names": ["Ala"]})[1]
+        self.assertIn("passengers", server.compare_summary(r, {**SUMMARY, "names_requested": None})["differences"])
+
+    async def test_failed_start_keeps_the_earlier_snapshot(self):
+        cid = self.base["connection_id"]
+        server.STARTED_PREFS.clear()
+        server.STARTED_PREFS[cid] = server.Preferences(seat_mode="preference")
+        with patch.object(server, "profile", return_value=server.Preferences()), \
+             patch.object(server, "STATE_FILE", Path("/nie/ma")):
+            await server.koleo_start_checkout(server.Purchase(**self.base))
+            with self.assertRaises(ValueError):
+                await server.koleo_start_checkout(server.Purchase(**self.base, passengers=1, passenger_names=["A", "B"]))
+        kept = server.STARTED_PREFS.pop(cid)
+        self.assertEqual(kept.seat_mode, "preference")
+
+    def test_seat_plan_uses_the_position_from_the_start(self):
+        server.STARTED_PREFS.clear()
+        server.STARTED_PREFS[self.base["connection_id"]] = server.Preferences()
+        with patch.object(server, "profile", return_value=server.Preferences(coach_position="front")):
+            out = server.choose_plan("auto", request=server.Purchase(**self.base))
+        server.STARTED_PREFS.clear()
+        self.assertEqual(out["preferences"]["coach_position"], "any")
+
+    def test_values_are_clean_and_pdf_is_not_a_default(self):
+        self.assertEqual(server.Preferences(passenger_names=[" Ala "]).passenger_names, ["Ala"])
+        for bad in ({"passenger_names": ["  "]}, {"ticket_view": "pdf"}):
+            with self.assertRaises(ValueError):
+                server.Preferences(**bad)
+        for bad in (False, 0, "", {}):
+            with self.assertRaises(ValueError):
+                server.Purchase(**self.base, seats=bad)
+        with patch.object(server, "profile", return_value=server.Preferences()):
+            self.assertIsNone(server.checkout_plan(self.base)[1]["seats"])
 
 
 class Stdio(unittest.IsolatedAsyncioTestCase):
